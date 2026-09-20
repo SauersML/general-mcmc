@@ -138,6 +138,10 @@ pub struct NUTSMassMatrixConfig {
     pub start_buffer: usize,
     pub end_buffer: usize,
     pub initial_window: usize,
+    /// Fixed weight of the shrinkage toward the identity in the fixed-schedule
+    /// warmup of [`GenericNUTS::run`]. The open warmup of
+    /// [`GenericNUTS::run_adaptive`] estimates its shrinkage from each window's
+    /// draws and never reads this field, like the three schedule fields above.
     pub regularize: f64,
     pub jitter: f64,
     pub dense_max_dim: usize,
@@ -266,6 +270,10 @@ impl<S: Float + FromPrimitive> MassMatrixWarmup<S> {
     }
 }
 
+/// The Euclidean metric `M` of the kinetic energy `p^T M^-1 p / 2`. `inv` is the
+/// inverse mass `M^-1`, the target covariance as the warmup estimates it, so the
+/// velocity `M^-1 p` moves every coordinate in units of its own spread; `sqrt` and
+/// `chol` are square roots of `M` itself, which draw the momenta `p ~ N(0, M)`.
 #[derive(Clone)]
 enum MassMatrix<S: Float> {
     Identity {
@@ -287,18 +295,24 @@ impl<S: Float + FromPrimitive> MassMatrix<S> {
         Self::Identity { dim }
     }
 
+    /// The diagonal metric whose inverse mass is `var`, the target variance
+    /// estimate floored at `jitter`. The mass is its reciprocal, so a momentum
+    /// coordinate has standard deviation `1/sqrt(var)`.
     fn diagonal_from_var(mut var: Vec<S>, jitter: S) -> Self {
         let mut inv = vec![S::zero(); var.len()];
         let mut sqrt = vec![S::zero(); var.len()];
         for i in 0..var.len() {
             let v = var[i].max(jitter);
             var[i] = v;
-            inv[i] = S::one() / v;
-            sqrt[i] = v.sqrt();
+            inv[i] = v;
+            sqrt[i] = S::one() / v.sqrt();
         }
         Self::Diagonal { inv, sqrt }
     }
 
+    /// The dense metric whose inverse mass is `cov` plus the smallest tried
+    /// jitter that factors. Momenta are drawn with the Cholesky factor of the mass
+    /// `cov^-1`.
     fn dense_from_cov(cov: Vec<S>, dim: usize, jitter: S) -> Option<Self> {
         let max_tries = 8usize;
         let mut j = jitter.max(S::from_f64(1e-10).unwrap());
@@ -307,10 +321,15 @@ impl<S: Float + FromPrimitive> MassMatrix<S> {
             for d in 0..dim {
                 cov_try[d * dim + d] = cov_try[d * dim + d] + j;
             }
-            if let Some(chol) = cholesky_spd(&cov_try, dim)
-                && let Some(inv) = invert_spd_from_cholesky(&chol, dim)
+            if let Some(cov_chol) = cholesky_spd(&cov_try, dim)
+                && let Some(mass) = invert_spd_from_cholesky(&cov_chol, dim)
+                && let Some(chol) = cholesky_spd(&mass, dim)
             {
-                return Some(Self::Dense { dim, inv, chol });
+                return Some(Self::Dense {
+                    dim,
+                    inv: cov_try,
+                    chol,
+                });
             }
             j = j * S::from_f64(10.0).unwrap();
         }
@@ -648,12 +667,13 @@ where
     /// the metric is fixed and dual averaging adapts the step size. The warmup
     /// ends at the first window where all of these hold:
     /// - the step size has stabilized: the window's mean acceptance statistic is
-    ///   within the stationarity boundary of the target, in standard errors of
-    ///   that mean;
+    ///   within the stationarity boundary of the mean that dual averaging, settled
+    ///   at its averaged step, produces over the window, in standard errors of
+    ///   that mean (see `GenericNUTSChain::settled_acceptance_deficit`);
     /// - the metric has stabilized: every coordinate's log posterior variance
     ///   differs from the previous window's by at most the boundary for `dim`
-    ///   simultaneous statistics, in units of its sampling error
-    ///   `sqrt(2/ESS)` in each window;
+    ///   simultaneous statistics, in units of its sampling error in each window
+    ///   (`WindowMoments::log_variance_error`);
     /// - the chains mix: split R-hat and ESS meet `targets` in every coordinate.
     ///
     /// The boundary for `k` statistics after `n` transitions is
@@ -661,8 +681,9 @@ where
     /// crosses it falls like `1/ln n`, so the expected number of windows is
     /// finite, while a departure that grows with the window still crosses it.
     /// A window whose metric had not stabilized replaces the metric with the
-    /// pooled within-chain covariance of its draws, regularized as configured,
-    /// and restarts step-size adaptation.
+    /// pooled within-chain covariance of its draws, shrunk toward the identity
+    /// by that window's own James-Stein intensity, and restarts step-size
+    /// adaptation.
     ///
     /// Instead of doubling forever, the warmup refuses when two consecutive
     /// windows have stabilized but their chains disagree, or have agreeing
@@ -703,6 +724,7 @@ where
         let mut disagreeing_windows = 0usize;
         let mut drifting: Option<(usize, bool, usize)> = None;
         loop {
+            let starts: Vec<usize> = self.chains.iter().map(|chain| chain.m).collect();
             let outputs: Vec<(Array2<V::Scalar>, Vec<V::Scalar>)> = self
                 .chains
                 .par_iter_mut()
@@ -721,9 +743,16 @@ where
                 },
             )?;
             let total_transitions = n_chains * transitions;
+            let settled_deficit: f64 = self
+                .chains
+                .iter()
+                .zip(&starts)
+                .map(|(chain, &start)| chain.settled_acceptance_deficit(start))
+                .sum();
             let step_stable = acceptance_z(
                 outputs.iter().map(|(_, accept)| accept.as_slice()),
                 target_accept,
+                settled_deficit,
             ) <= stationarity_boundary(1, total_transitions);
             let change = previous
                 .as_ref()
@@ -769,8 +798,11 @@ where
                 _ => None,
             };
             if !metric_stable {
-                let draws: Vec<&Array2<V::Scalar>> = outputs.iter().map(|(draws, _)| draws).collect();
-                if let Some(metric) = pooled_metric(&draws, &mass_config) {
+                let draws: Vec<&Array2<V::Scalar>> =
+                    outputs.iter().map(|(draws, _)| draws).collect();
+                if let Some(metric) =
+                    pooled_metric(&draws, &mass_config, moments.identity_shrinkage())
+                {
                     for chain in self.chains.iter_mut() {
                         chain.mass_matrix = metric.clone();
                         chain.restart_step_size_adaptation();
@@ -793,7 +825,8 @@ where
             .par_iter_mut()
             .map(|chain| chain.collect(n_collect))
             .collect();
-        let views: Vec<ArrayView2<V::Scalar>> = collected.iter().map(|draws| draws.view()).collect();
+        let views: Vec<ArrayView2<V::Scalar>> =
+            collected.iter().map(|draws| draws.view()).collect();
         let sample =
             ndarray::stack(Axis(0), &views).expect("expected stacking chain samples to succeed");
         let run_stats = RunStats::from(sample.view());
@@ -1021,6 +1054,42 @@ where
         self.step_accept();
     }
 
+    /// The sum of `target - alpha_i` over this chain's transitions `start + 1..=m`
+    /// that dual averaging itself produces once its step has settled at the
+    /// averaged step `epsilon_bar`.
+    ///
+    /// Derivation. With `eta_i = 1/(i + t0)`, the update
+    /// `h_i = (1 - eta_i) h_{i-1} + eta_i (target - alpha_i)` from `h_0 = 0` makes
+    /// `H_m = (m + t0) h_m` the running sum `sum_{i<=m} (target - alpha_i)`
+    /// exactly, and the step it sets, `ln eps_m = mu - sqrt(m) h_m / gamma`, gives
+    /// `H_m = gamma (mu - ln eps_m) (m + t0) / sqrt(m)`. A step that has settled
+    /// at `ln epsilon_bar` therefore still leaves the window
+    /// `H_m - H_start = gamma (mu - ln epsilon_bar) [(m + t0)/sqrt(m) - (start + t0)/sqrt(start)]`
+    /// short of the target (the start term is `0` at a restart, where `H_0 = 0`).
+    /// That is dual averaging's shrinkage toward `mu`. It shrinks like `1/sqrt(m)`
+    /// per transition, the same rate as the window mean's standard error, so a
+    /// window mean compared with the target alone stays that many standard errors
+    /// off for good, and without end once the acceptance statistic is
+    /// concentrated (a target near 1).
+    fn settled_acceptance_deficit(&self, start: usize) -> f64 {
+        let t0 = self.t_0 as f64;
+        let settled_sum = |m: usize| {
+            if m == 0 {
+                0.0
+            } else {
+                (m as f64 + t0) / (m as f64).sqrt()
+            }
+        };
+        let pull = (self.mu - self.epsilon_bar.ln())
+            .to_f64()
+            .expect("the step size is representable as f64")
+            * self
+                .gamma
+                .to_f64()
+                .expect("the dual-averaging gain is representable as f64");
+        pull * (settled_sum(self.m) - settled_sum(start))
+    }
+
     /// Starts an open-ended warmup: `run`'s windowed schedule is switched off, a
     /// step size is found for the current metric, and dual averaging runs until
     /// `end_warmup`.
@@ -1224,8 +1293,7 @@ where
             alpha / V::Scalar::from_usize(n_alpha).expect("successful conversion of n_alpha");
         let mut eta = V::Scalar::one()
             / V::Scalar::from_usize(self.m + self.t_0).expect("successful conversion of m + t_0");
-        self.h_bar =
-            (V::Scalar::one() - eta) * self.h_bar + eta * (self.target_accept_p - accept);
+        self.h_bar = (V::Scalar::one() - eta) * self.h_bar + eta * (self.target_accept_p - accept);
         if self.m <= self.n_discard {
             let m = V::Scalar::from_usize(self.m).expect("successful conversion of m");
             self.epsilon = (self.mu - m.sqrt() / self.gamma * self.h_bar).exp();
@@ -1268,11 +1336,13 @@ struct WindowMoments {
     /// Natural log of each coordinate's pooled within-chain variance, `-inf` for
     /// a coordinate that no chain moved in.
     log_variance: Vec<f64>,
-    /// Each coordinate's ESS summed over chains, each chain split on its own. It
-    /// prices the pooled within-chain variance, and unlike the multi-chain ESS it
-    /// stays large when chains sample separate regions well.
-    within_ess: Vec<f64>,
+    /// Smallest over coordinates of the ESS summed over chains, each chain split
+    /// on its own. Unlike the multi-chain ESS it stays large when chains sample
+    /// separate regions well.
     min_within_ess: f64,
+    /// Sampling variance of each coordinate's `log_variance`; see
+    /// `log_variance_error`.
+    log_variance_error: Vec<f64>,
     max_rhat: f64,
     /// Multi-chain split ESS, smallest over coordinates.
     min_ess: f64,
@@ -1288,7 +1358,8 @@ struct VarianceChange {
 }
 
 impl WindowMoments {
-    /// `None` when split R-hat or ESS is not a number in some coordinate.
+    /// `None` when split R-hat, or the ESS of the draws or of their squared
+    /// deviations, is not a number in some coordinate.
     fn from_sample<S: ToPrimitive + Clone>(sample: ArrayView3<S>) -> Option<Self> {
         let (rhat, ess) = split_rhat_mean_ess(sample.view());
         if rhat.iter().chain(ess.iter()).any(|value| value.is_nan()) {
@@ -1307,29 +1378,110 @@ impl WindowMoments {
         }
         let min_within_ess = within_ess.iter().copied().fold(f64::INFINITY, f64::min);
         let dof = (n_chains * (len - 1)) as f64;
-        let mut log_variance = Vec::with_capacity(dim);
-        for d in 0..dim {
-            let mut sum_sq = 0.0;
-            for c in 0..n_chains {
+        // Each draw's squared deviation from its own chain's mean, the series whose
+        // pooled mean is the window's variance.
+        let mut squared = Array3::<f64>::zeros((n_chains, len, dim));
+        for c in 0..n_chains {
+            for d in 0..dim {
                 let values: Vec<f64> = sample
                     .slice(s![c, .., d])
                     .iter()
                     .map(|x| x.to_f64().expect("draw is representable as f64"))
                     .collect();
                 let mean = values.iter().sum::<f64>() / len as f64;
-                sum_sq += values.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>();
+                for (t, x) in values.iter().enumerate() {
+                    squared[[c, t, d]] = (x - mean) * (x - mean);
+                }
             }
-            log_variance.push((sum_sq / dof).ln());
+        }
+        let mut squared_ess = vec![0.0; dim];
+        for c in 0..n_chains {
+            let (_, chain_ess) = split_rhat_mean_ess(squared.slice(s![c..c + 1, .., ..]));
+            for (total, value) in squared_ess.iter_mut().zip(chain_ess.iter()) {
+                *total += value;
+            }
+        }
+        let mut log_variance = Vec::with_capacity(dim);
+        let mut log_variance_error = Vec::with_capacity(dim);
+        for (d, &ess_of_squares) in squared_ess.iter().enumerate() {
+            let mut sum_sq = 0.0;
+            let mut spread_of_squares = 0.0;
+            for c in 0..n_chains {
+                let column = squared.slice(s![c, .., d]);
+                let chain_sum = column.sum();
+                sum_sq += chain_sum;
+                let chain_mean = chain_sum / len as f64;
+                spread_of_squares += column
+                    .iter()
+                    .map(|w| (w - chain_mean) * (w - chain_mean))
+                    .sum::<f64>();
+            }
+            let variance = sum_sq / dof;
+            let variance_of_squares = spread_of_squares / dof;
+            log_variance.push(variance.ln());
+            log_variance_error.push(if variance_of_squares == 0.0 {
+                // Squared deviations that never vary determine the variance exactly.
+                0.0
+            } else if ess_of_squares.is_nan() {
+                return None;
+            } else {
+                variance_of_squares / (ess_of_squares * variance * variance)
+            });
         }
         let max_rhat = rhat.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let min_ess = ess.iter().copied().fold(f64::INFINITY, f64::min);
         Some(Self {
             log_variance,
-            within_ess,
             min_within_ess,
+            log_variance_error,
             max_rhat,
             min_ess,
         })
+    }
+
+    /// Sampling variance of coordinate `d`'s log pooled within-chain variance
+    /// `ln s_d`. The variance is the pooled mean of the squared deviations
+    /// `w_t = (x_t - chain mean)^2`, so its error is their Monte Carlo standard
+    /// error: `Var(w) / ESS(w)`, over `s_d^2` for the log. `Var(w)` is the pooled
+    /// within-chain variance of `w` (the fourth moment; `2 s_d^2` for Gaussian
+    /// draws) and `ESS(w)` its ESS summed over chains, each split on its own.
+    /// It is the ESS of the squares, not of the draws: NUTS draws are often
+    /// antithetic, so their own ESS exceeds the squares' and priced the variance
+    /// as more precise than it is (at 100 coordinates the stability test then
+    /// never passed, gam#3263). The metric-stability test and the shrinkage
+    /// intensity both price a window's variance with this one error.
+    fn log_variance_error(&self, d: usize) -> f64 {
+        self.log_variance_error[d]
+    }
+
+    /// The James-Stein intensity toward the identity of the metric this window
+    /// supports: with `x_d = ln s_d` the log pooled within-chain variances and
+    /// `v_d = log_variance_error(d)`,
+    /// `lambda = min(1, sum_d v_d / sum_d x_d^2)`.
+    ///
+    /// Derivation (James and Stein 1961, in the Ledoit-Wolf plug-in form). The
+    /// window estimates `theta_d = ln sigma_d^2` by `x_d`, with sampling variance
+    /// `v_d`; the identity metric is `theta = 0`. The common shrinkage
+    /// `(1 - lambda) x_d` has expected summed squared error
+    /// `(1 - lambda)^2 sum_d (theta_d^2 + v_d) - 2 (1 - lambda) sum_d theta_d^2 + sum_d theta_d^2`,
+    /// least at `lambda = sum_d v_d / sum_d E x_d^2`, which lies in `[0, 1]`
+    /// because `E x_d^2 = theta_d^2 + v_d`. `lambda` is its plug-in. The plug-in
+    /// ratio exceeds 1 only where the window cannot tell its variances from the
+    /// identity's within their sampling error, and 1 is then the minimiser's own
+    /// bound. The shrinkage is in log variance, the scale of both the stability
+    /// test's error and the metric's effect on the sampler (the condition number
+    /// of the metric-scaled posterior), so a coordinate of small variance is never
+    /// widened by the noise of a large one. A short or noisy window keeps a metric
+    /// near the identity, the target of a whitened posterior, and the intensity
+    /// vanishes like `1/ESS` once the windows resolve a departure from it.
+    fn identity_shrinkage(&self) -> f64 {
+        let mut risk = 0.0;
+        let mut spread = 0.0;
+        for d in 0..self.log_variance.len() {
+            risk += self.log_variance_error(d);
+            spread += self.log_variance[d] * self.log_variance[d];
+        }
+        if risk >= spread { 1.0 } else { risk / spread }
     }
 
     fn largest_variance_change(&self, earlier: &Self) -> VarianceChange {
@@ -1340,7 +1492,7 @@ impl WindowMoments {
         };
         for d in 0..self.log_variance.len() {
             let delta = self.log_variance[d] - earlier.log_variance[d];
-            let error = (2.0 / self.within_ess[d] + 2.0 / earlier.within_ess[d]).sqrt();
+            let error = (self.log_variance_error(d) + earlier.log_variance_error(d)).sqrt();
             let z = if delta.is_nan() {
                 f64::INFINITY
             } else {
@@ -1358,9 +1510,14 @@ impl WindowMoments {
     }
 }
 
-/// Distance of the mean acceptance statistic from `target`, in standard errors of
-/// that mean.
-fn acceptance_z<'a, S: ToPrimitive + 'a>(windows: impl Iterator<Item = &'a [S]>, target: f64) -> f64 {
+/// Distance of a window's mean acceptance statistic from the mean a settled
+/// dual averaging produces over it, `target - settled_deficit / n` for `n`
+/// transitions, in standard errors of that mean.
+fn acceptance_z<'a, S: ToPrimitive + 'a>(
+    windows: impl Iterator<Item = &'a [S]>,
+    target: f64,
+    settled_deficit: f64,
+) -> f64 {
     let values: Vec<f64> = windows
         .flat_map(|window| {
             window
@@ -1372,7 +1529,7 @@ fn acceptance_z<'a, S: ToPrimitive + 'a>(windows: impl Iterator<Item = &'a [S]>,
     let mean = values.iter().sum::<f64>() / n;
     let variance = values.iter().map(|a| (a - mean) * (a - mean)).sum::<f64>() / (n - 1.0);
     let error = (variance / n).sqrt();
-    let gap = (mean - target).abs();
+    let gap = (mean - (target - settled_deficit / n)).abs();
     if error > 0.0 {
         gap / error
     } else if gap == 0.0 {
@@ -1409,12 +1566,16 @@ fn stationarity_boundary(simultaneous: usize, transitions: usize) -> f64 {
 }
 
 /// The metric one warmup window's draws support: the pooled within-chain
-/// covariance, regularized toward the identity and floored at the configured
-/// jitter. `None` keeps the current metric, when adaptation is off or a dense
-/// factorization fails.
+/// covariance shrunk toward the identity with intensity `shrinkage`, floored at
+/// the configured jitter. Each variance `s_d` becomes `s_d^(1 - shrinkage)`, the
+/// shrinkage of `ln s_d` toward `ln 1 = 0`; a dense metric keeps a
+/// `1 - shrinkage` share of each correlation between those variances. `None`
+/// keeps the current metric, when adaptation is off or a dense factorization
+/// fails.
 fn pooled_metric<S: Float + FromPrimitive>(
     windows: &[&Array2<S>],
     config: &NUTSMassMatrixConfig,
+    shrinkage: f64,
 ) -> Option<MassMatrix<S>> {
     let dim = windows.first()?.ncols();
     let dense = match config.adaptation {
@@ -1430,8 +1591,7 @@ fn pooled_metric<S: Float + FromPrimitive>(
         return None;
     }
     let n_denom = S::from_usize(dof)?;
-    let reg = S::from_f64(config.regularize)?;
-    let one_minus_reg = S::one() - reg;
+    let kept = S::from_f64(1.0 - shrinkage)?;
     let jitter = metric_jitter::<S>(config)?;
     let mut sums = vec![S::zero(); if dense { dim * dim } else { dim }];
     let mut centered = vec![S::zero(); dim];
@@ -1457,14 +1617,28 @@ fn pooled_metric<S: Float + FromPrimitive>(
             }
         }
     }
+    // `s^(1 - shrinkage)`, read as `s^0 = 1` at full shrinkage whatever `s` is.
+    let shrunk = |raw: S| {
+        if kept == S::zero() {
+            S::one()
+        } else {
+            (kept * raw.ln()).exp()
+        }
+    };
     if dense {
+        let raw_variance: Vec<S> = (0..dim).map(|d| sums[d * dim + d] / n_denom).collect();
+        let variance: Vec<S> = raw_variance.iter().map(|&raw| shrunk(raw)).collect();
         for i in 0..dim {
             for j in i..dim {
                 let raw = sums[i * dim + j] / n_denom;
                 let v = if i == j {
-                    (one_minus_reg * raw + reg).max(jitter)
+                    variance[i].max(jitter)
+                } else if raw == S::zero() {
+                    // A coordinate no chain moved in covaries with nothing.
+                    S::zero()
                 } else {
-                    one_minus_reg * raw
+                    let correlation = raw / (raw_variance[i] * raw_variance[j]).sqrt();
+                    kept * correlation * (variance[i] * variance[j]).sqrt()
                 };
                 sums[i * dim + j] = v;
                 sums[j * dim + i] = v;
@@ -1474,7 +1648,7 @@ fn pooled_metric<S: Float + FromPrimitive>(
     } else {
         let var = sums
             .into_iter()
-            .map(|raw| (one_minus_reg * raw / n_denom + reg).max(jitter))
+            .map(|sum| shrunk(sum / n_denom).max(jitter))
             .collect();
         Some(MassMatrix::diagonal_from_var(var, jitter))
     }
@@ -1924,11 +2098,15 @@ where
 mod tests {
     use super::{
         AdaptiveWarmupError, GenericNUTS, MassMatrix, MassMatrixAdaptation, MassMatrixWarmup,
-        MixingTargets, NUTSMassMatrixConfig, maybe_update_mass_matrix, pooled_metric,
-        stationarity_boundary,
+        MixingTargets, NUTSMassMatrixConfig, WindowMoments, maybe_update_mass_matrix,
+        pooled_metric, stationarity_boundary,
     };
     use crate::generic_hmc::HamiltonianTarget;
-    use ndarray::{Array1, Array2};
+    use crate::stats::split_rhat_mean_ess;
+    use ndarray::{Array1, Array2, Array3};
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
+    use rand_distr::StandardNormal;
 
     struct UnitGaussian;
 
@@ -1988,11 +2166,112 @@ mod tests {
         }
     }
 
+    /// The deficit the step test allows for is dual averaging's own identity:
+    /// after every window, `(m + t0) h_m` equals the running sum of
+    /// `target - alpha_i` and `gamma (mu - ln eps_m) (m + t0) / sqrt(m)`, to the
+    /// recursion's rounding (recursive summation's `(m + t0) eps sum |term|`, twice
+    /// for the two roundings of each update).
+    #[test]
+    fn settled_acceptance_deficit_rests_on_the_dual_averaging_identity() {
+        let target = 0.99;
+        let mut sampler = GenericNUTS::new_with_mass_matrix(
+            UnitGaussian,
+            vec![Array1::from_elem(4, 0.5)],
+            target,
+            NUTSMassMatrixConfig::default(),
+        )
+        .set_seed(3263);
+        let chain = &mut sampler.chains[0];
+        chain.begin_open_warmup();
+        let (mut sum, mut magnitude) = (0.0_f64, 0.0_f64);
+        let mut len = 4;
+        for _ in 0..8 {
+            let (_, accept) = chain.warmup_window(len);
+            for alpha in accept {
+                sum += target - alpha;
+                magnitude += (target - alpha).abs();
+            }
+            let m = chain.m as f64;
+            let t0 = chain.t_0 as f64;
+            let running = (m + t0) * chain.h_bar;
+            let from_step = chain.gamma * (chain.mu - chain.epsilon.ln()) * (m + t0) / m.sqrt();
+            let bar = 4.0 * (m + t0) * f64::EPSILON * magnitude.max(1.0);
+            assert!(
+                (running - sum).abs() <= bar,
+                "m={m}: (m + t0) h = {running}, sum {sum}"
+            );
+            assert!(
+                (from_step - running).abs() <= bar,
+                "m={m}: step form {from_step}, running sum {running}"
+            );
+            len *= 2;
+        }
+    }
+
+    /// Targets near 1 concentrate the acceptance statistic, so a window mean
+    /// compared with the target alone never came within its standard error and
+    /// the open warmup doubled its windows without end (gam#3263: 0.98 and 0.99
+    /// ran past 60M gradients on a 4-D unit Gaussian). Allowing for dual
+    /// averaging's own deficit, both end, and the draws recover the target's
+    /// mean and variance within 5 Monte Carlo standard errors per coordinate
+    /// (a false alarm below 1e-6 each), with the error of the variance taken
+    /// from the effective sample size of the squared draws.
+    #[test]
+    fn open_warmup_ends_at_high_target_acceptance_and_samples_the_target() {
+        for (target, seed) in [(0.98, 31), (0.99, 32)] {
+            let initial = vec![Array1::from_elem(4, 1.0), Array1::from_elem(4, -1.0)];
+            let mut sampler = GenericNUTS::new_with_mass_matrix(
+                UnitGaussian,
+                initial,
+                target,
+                NUTSMassMatrixConfig::default(),
+            )
+            .set_seed(seed);
+            let (sample, _, warmup) = sampler
+                .run_adaptive(
+                    400,
+                    MixingTargets {
+                        max_rhat: 1.1,
+                        min_ess: 100.0,
+                    },
+                )
+                .expect("a unit Gaussian warms up at a high target");
+            let squared = sample.mapv(|x| x * x);
+            let (_, ess) = split_rhat_mean_ess(sample.view());
+            let (_, ess_squared) = split_rhat_mean_ess(squared.view());
+            let n = (sample.dim().0 * sample.dim().1) as f64;
+            for d in 0..4 {
+                let mean = sample.slice(ndarray::s![.., .., d]).sum() / n;
+                let second = squared.slice(ndarray::s![.., .., d]).sum() / n;
+                assert!(
+                    mean.abs() <= 5.0 / ess[d].sqrt(),
+                    "target {target}, {warmup:?}: coordinate {d} mean {mean}, ESS {}",
+                    ess[d]
+                );
+                assert!(
+                    (second - 1.0).abs() <= 5.0 * (2.0 / ess_squared[d]).sqrt(),
+                    "target {target}, {warmup:?}: coordinate {d} second moment {second}, ESS {}",
+                    ess_squared[d]
+                );
+            }
+        }
+    }
+
     #[test]
     fn open_warmup_refuses_chains_held_in_separate_modes() {
-        let initial = vec![Array1::from_elem(1, -8.0), Array1::from_elem(1, 8.0)];
+        // The refusal needs both chains to stay in their own mode through warmup.
+        // They cross by a leapfrog jump, not over the barrier: an early
+        // dual-averaging step near 2 sqrt(c) mode widths carries typical states of
+        // one mode onto the other in a single step, so the chance falls only
+        // polynomially in the separation c. Summed over the steps that 5000
+        // warmups visited, that one-step chance predicts crossings on 7.9% of seeds
+        // at c = 8 (29 of 500 crossed), 0.6% at 32 and 1.7e-7 at 2048. 2048 is the
+        // smallest doubling of 8 below the 1e-6 false-alarm level of the other
+        // tests here, and none of 500 seeds crossed at it.
+        let center = 2048.0;
+        let initial = vec![Array1::from_elem(1, -center), Array1::from_elem(1, center)];
         let mut sampler = GenericNUTS::new_with_mass_matrix(
-            TwoModes { center: 8.0 },
+            TwoModes { center },
             initial,
             0.9,
             NUTSMassMatrixConfig::default(),
@@ -2012,19 +2291,105 @@ mod tests {
 
     #[test]
     fn pooled_metric_centres_each_chain_on_its_own_mean() {
-        let low = Array2::from_shape_vec((4, 1), vec![-11.0_f64, -9.0, -11.0, -9.0])
-            .expect("4x1 draws");
+        let low =
+            Array2::from_shape_vec((4, 1), vec![-11.0_f64, -9.0, -11.0, -9.0]).expect("4x1 draws");
         let high =
             Array2::from_shape_vec((4, 1), vec![9.0_f64, 11.0, 9.0, 11.0]).expect("4x1 draws");
-        let config = NUTSMassMatrixConfig {
-            regularize: 0.0,
-            ..NUTSMassMatrixConfig::default()
-        };
-        match pooled_metric(&[&low, &high], &config) {
+        match pooled_metric(&[&low, &high], &NUTSMassMatrixConfig::default(), 0.0) {
             // Each chain deviates by 1 from its own mean: 8 squares over 6 degrees
             // of freedom, whatever the distance between the chains.
-            Some(MassMatrix::Diagonal { sqrt, .. }) => {
-                assert!((sqrt[0] * sqrt[0] - 8.0 / 6.0).abs() < 1e-12);
+            Some(MassMatrix::Diagonal { inv, .. }) => {
+                assert!((inv[0] - 8.0 / 6.0).abs() < 1e-12);
+            }
+            _ => panic!("expected a diagonal metric"),
+        }
+    }
+
+    /// The intensity is the plug-in James-Stein ratio wherever that ratio is
+    /// below one, and vanishes like `1/ESS` as the window resolves variances
+    /// away from the identity's: no hand-set weight survives a resolved window.
+    #[test]
+    fn identity_shrinkage_is_the_james_stein_ratio_and_vanishes_as_the_window_resolves() {
+        let log_variance = vec![4.0_f64.ln(), 0.25_f64.ln()];
+        let spread: f64 = log_variance.iter().map(|x| x * x).sum();
+        let mut previous = f64::INFINITY;
+        for ess in [1e1, 1e2, 1e4, 1e6] {
+            let moments = WindowMoments {
+                log_variance: log_variance.clone(),
+                min_within_ess: ess,
+                log_variance_error: vec![2.0 / ess; 2],
+                max_rhat: 1.0,
+                min_ess: ess,
+            };
+            let lambda = moments.identity_shrinkage();
+            let expected = (2.0 * 2.0 / ess / spread).min(1.0);
+            assert!(
+                (lambda - expected).abs() <= 4.0 * f64::EPSILON * expected,
+                "ESS {ess}: intensity {lambda}, James-Stein ratio {expected}"
+            );
+            assert!(
+                lambda < previous,
+                "ESS {ess}: intensity {lambda} did not fall"
+            );
+            previous = lambda;
+        }
+    }
+
+    /// A window whose variances sit within their sampling error of the
+    /// identity's keeps the identity metric exactly.
+    #[test]
+    fn identity_shrinkage_keeps_the_identity_when_the_window_cannot_resolve_a_departure() {
+        let moments = WindowMoments {
+            log_variance: vec![1.1_f64.ln(), 0.9_f64.ln()],
+            min_within_ess: 8.0,
+            log_variance_error: vec![2.0 / 8.0; 2],
+            max_rhat: 1.0,
+            min_ess: 8.0,
+        };
+        assert_eq!(moments.identity_shrinkage(), 1.0);
+        let low = Array2::from_shape_vec((4, 2), vec![0.5, -1.0, 1.5, 0.0, 0.5, -2.0, 1.5, 1.0])
+            .expect("4x2 draws");
+        match pooled_metric(&[&low], &NUTSMassMatrixConfig::default(), 1.0) {
+            Some(MassMatrix::Diagonal { sqrt, .. }) => assert_eq!(sqrt, vec![1.0, 1.0]),
+            _ => panic!("expected a diagonal metric"),
+        }
+    }
+
+    /// Independent draws from N(0, diag(100, 0.01)), 2 chains of 5000: the
+    /// window's metric recovers both variances to within 5 of its own log
+    /// sampling errors (`sqrt(2/ESS)` for Gaussian draws; a false alarm below
+    /// 1e-6 per coordinate) plus the shrinkage's own pull `lambda |ln s_d|`. A
+    /// fixed weight `r` toward the identity would hold the 0.01 coordinate at
+    /// `r + (1 - r) 0.01`, which for the fixed weights gam#3263 replaces
+    /// (0.10-0.18) is 11-19 times too wide, a log error of 2.4-2.9.
+    #[test]
+    fn window_metric_recovers_variances_far_from_the_identity() {
+        let (chains, len) = (2, 5000);
+        let variance = [100.0_f64, 0.01];
+        let mut rng = SmallRng::seed_from_u64(3263);
+        let sample = Array3::from_shape_fn((chains, len, 2), |(_, _, d)| {
+            let z: f64 = rng.sample(StandardNormal);
+            z * variance[d].sqrt()
+        });
+        let moments = WindowMoments::from_sample(sample.view()).expect("finite diagnostics");
+        let lambda = moments.identity_shrinkage();
+        let windows: Vec<Array2<f64>> = (0..chains)
+            .map(|c| sample.index_axis(ndarray::Axis(0), c).to_owned())
+            .collect();
+        let views: Vec<&Array2<f64>> = windows.iter().collect();
+        match pooled_metric(&views, &NUTSMassMatrixConfig::default(), lambda) {
+            Some(MassMatrix::Diagonal { inv, .. }) => {
+                for d in 0..2 {
+                    let error = (inv[d] / variance[d]).ln().abs();
+                    let bar = 5.0 * moments.log_variance_error(d).sqrt()
+                        + lambda * moments.log_variance[d].abs();
+                    assert!(
+                        error <= bar,
+                        "coordinate {d}: metric {} for variance {}, log error {error} over {bar}",
+                        inv[d],
+                        variance[d]
+                    );
+                }
             }
             _ => panic!("expected a diagonal metric"),
         }
@@ -2042,13 +2407,78 @@ mod tests {
         let mass = MassMatrix::diagonal_from_var(vec![4.0_f64, 9.0_f64], 1e-12);
         let p = [2.0_f64, 3.0_f64];
         let ke = mass.kinetic(&p);
-        // 0.5 * (2^2/4 + 3^2/9) = 1.0
-        assert!((ke - 1.0).abs() < 1e-12);
+        // The inverse mass is the variance: 0.5 * (4 * 2^2 + 9 * 3^2) = 48.5.
+        assert!((ke - 48.5).abs() < 1e-12);
 
         let mut out = [0.0_f64; 2];
         mass.inv_mul(&p, &mut out);
-        assert!((out[0] - 0.5).abs() < 1e-12);
-        assert!((out[1] - (1.0 / 3.0)).abs() < 1e-12);
+        assert!((out[0] - 8.0).abs() < 1e-12);
+        assert!((out[1] - 27.0).abs() < 1e-12);
+    }
+
+    /// Hamiltonian dynamics whiten a Gaussian when the inverse mass is its
+    /// covariance: on N(0, diag(sd^2)) with the metric its variances give, one
+    /// leapfrog step from `x = sd z`, `p = p_z / sd` is the unit Gaussian step
+    /// from `(z, p_z)` under the identity metric, coordinate by coordinate. With
+    /// the variance as the mass instead (this module before gam#3263) the step
+    /// moves a coordinate of spread `sd` at frequency `1/sd^2`, squaring the
+    /// anisotropy the metric exists to remove.
+    #[test]
+    fn adapted_metric_whitens_the_leapfrog() {
+        struct Scaled(Vec<f64>);
+        impl HamiltonianTarget<Array1<f64>> for Scaled {
+            fn logp_and_grad(&self, position: &Array1<f64>, grad: &mut Array1<f64>) -> f64 {
+                let mut logp = 0.0;
+                for d in 0..self.0.len() {
+                    let z = position[d] / self.0[d];
+                    grad[d] = -z / self.0[d];
+                    logp -= 0.5 * z * z;
+                }
+                logp
+            }
+        }
+        let sd = vec![4.0_f64, 0.25];
+        let variance: Vec<f64> = sd.iter().map(|s| s * s).collect();
+        let metric = MassMatrix::diagonal_from_var(variance, 0.0);
+        let (z, p_z, epsilon) = ([0.7_f64, -1.3], [0.4_f64, 1.1], 0.9);
+        let mut x = Array1::from_iter((0..2).map(|d| sd[d] * z[d]));
+        let mut p = Array1::from_iter((0..2).map(|d| p_z[d] / sd[d]));
+        let mut grad = Array1::zeros(2);
+        Scaled(sd.clone()).logp_and_grad(&x, &mut grad);
+        super::leapfrog_with_mass(
+            &mut x,
+            &mut p,
+            &mut grad,
+            epsilon,
+            &Scaled(sd.clone()),
+            &metric,
+        );
+        let mut zw = Array1::from_vec(z.to_vec());
+        let mut pw = Array1::from_vec(p_z.to_vec());
+        let mut gw = zw.mapv(|v: f64| -v);
+        super::leapfrog_with_mass(
+            &mut zw,
+            &mut pw,
+            &mut gw,
+            epsilon,
+            &UnitGaussian,
+            &MassMatrix::identity(2),
+        );
+        for d in 0..2 {
+            let bar = 8.0 * f64::EPSILON * (1.0 + zw[d].abs() + pw[d].abs());
+            assert!(
+                (x[d] / sd[d] - zw[d]).abs() <= bar,
+                "coordinate {d}: position {} against {}",
+                x[d] / sd[d],
+                zw[d]
+            );
+            assert!(
+                (p[d] * sd[d] - pw[d]).abs() <= bar,
+                "coordinate {d}: momentum {} against {}",
+                p[d] * sd[d],
+                pw[d]
+            );
+        }
     }
 
     #[test]

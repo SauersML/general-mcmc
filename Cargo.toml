@@ -25,7 +25,6 @@ arrow = {version="56.2", optional=true}
 parquet = {version="56.2", optional=true}
 burn = { version = "0.21", features = ["autodiff", "ndarray"] }
 ndarray = { version = "0.17.1", features = ["rayon"] }
-ndarray-stats = "0.6"
 rustfft = "6.4"
 
 [features]

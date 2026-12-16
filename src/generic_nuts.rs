@@ -2551,11 +2551,13 @@ mod tests {
 
     #[test]
     fn a_run_without_warmup_uses_the_step_it_was_given_or_finds_one() {
-        let target = Scaled { sd: vec![0.01] };
-        let mut chain = GenericNUTSChain::new(target, Array1::zeros(1), 0.8).set_seed(1);
-        let sample = chain.run(100, 0);
-        let moved = (1..100).filter(|&i| sample[[i, 0]] != sample[[i - 1, 0]]);
-        assert!(moved.count() > 80);
+        let target = Scaled { sd: vec![0.01; 10] };
+        let mut chain = GenericNUTSChain::new(target, Array1::from_elem(10, 0.01), 0.8).set_seed(1);
+        chain.run(2, 0);
+        let found = chain.epsilon.expect("the first transition finds a step size");
+        assert!((0.001..0.05).contains(&found), "{found}");
+        chain.run(100, 0);
+        assert_eq!(chain.epsilon, Some(found));
         chain.run(0, 200);
         let adapted = chain.epsilon;
         chain.run(10, 0);

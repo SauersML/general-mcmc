@@ -116,13 +116,14 @@ where
 {
     use csv::Writer;
     use std::fs::File;
-    // Extract data as TensorData and convert to a flat Vec<T>
     let shape = tensor.dims(); // expected to be [num_chains, num_obs, num_dimensions]
     let data = tensor.to_data();
     let (num_chains, num_obs, num_dims) = (shape[0], shape[1], shape[2]);
-    let flat: Vec<f32> = data
-        .to_vec()
-        .map_err(|e| format!("Converting data to Vec failed.\nData: {data:?}.\nError: {e:?}"))?;
+    // Each value is written in its own precision, so that it reads back unchanged.
+    let flat: Vec<String> = match data.dtype {
+        burn::tensor::DType::F64 => data.iter::<f64>().map(|v| v.to_string()).collect(),
+        _ => data.iter::<f32>().map(|v| v.to_string()).collect(),
+    };
 
     let mut wtr = Writer::from_writer(File::create(filename)?);
 
@@ -136,8 +137,7 @@ where
         for obs_idx in 0..num_obs {
             let mut row = vec![chain_idx.to_string(), obs_idx.to_string()];
             let offset = chain_idx * num_obs * num_dims + obs_idx * num_dims;
-            let row_slice = &flat[offset..offset + num_dims];
-            row.extend(row_slice.iter().map(|v| v.to_string()));
+            row.extend_from_slice(&flat[offset..offset + num_dims]);
             wtr.write_record(&row)?;
         }
     }

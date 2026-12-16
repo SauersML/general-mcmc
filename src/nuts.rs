@@ -214,51 +214,7 @@ where
     pub fn run(&mut self, n_collect: usize, n_discard: usize) -> Tensor<B, 3> {
         // Note: On GPU backends, NUTS can be slower due to CPU-driven tree building
         // and synchronization when evaluating stop criteria. Prefer HMC for GPU-heavy workloads.
-        if n_collect == 0 {
-            let (n_chains, dim) = {
-                let chains = self.inner.chains_mut();
-                let n_chains = chains.len();
-                let dim = chains[0].position().dims()[0];
-                (n_chains, dim)
-            };
-            return Tensor::<B, 3>::empty([n_chains, 0, dim], TensorCreationOptions::<B>::float());
-        }
-
-        let chains = self.inner.chains_mut();
-        let n_chains = chains.len();
-        let dim = chains[0].position().dims()[0];
-        let mut out = Tensor::<B, 3>::empty(
-            [n_chains, n_collect, dim],
-            TensorCreationOptions::<B>::float(),
-        );
-
-        for (chain_idx, chain) in chains.iter_mut().enumerate() {
-            chain.init_chain_state(n_collect, n_discard);
-            let total = n_collect + n_discard;
-            for step_idx in 0..total {
-                if step_idx > 0 {
-                    chain.step();
-                }
-                if step_idx >= n_discard {
-                    let pos = chain
-                        .position()
-                        .clone()
-                        .unsqueeze_dim::<2>(0)
-                        .unsqueeze_dim::<3>(0);
-                    out.inplace(|tensor| {
-                        tensor.slice_assign(
-                            [
-                                chain_idx..chain_idx + 1,
-                                step_idx - n_discard..step_idx - n_discard + 1,
-                                0..dim,
-                            ],
-                            pos,
-                        )
-                    });
-                }
-            }
-        }
-        out
+        array3_to_tensor(self.inner.run(n_collect, n_discard))
     }
 
     /// Run with live progress bars and collect summary stats.
@@ -402,30 +358,12 @@ where
     /// # Returns
     /// A 2D tensor of shape `[n_collect, D]` containing collected samples.
     pub fn run(&mut self, n_collect: usize, n_discard: usize) -> Tensor<B, 2> {
-        if n_collect == 0 {
-            let dim = self.inner.position().dims()[0];
-            return Tensor::<B, 2>::empty([0, dim], TensorCreationOptions::<B>::float());
-        }
-
-        let dim = self.inner.init_chain_state(n_collect, n_discard);
-        let mut out = Tensor::<B, 2>::empty([n_collect, dim], TensorCreationOptions::<B>::float());
-        let total = n_collect + n_discard;
-
-        for step_idx in 0..total {
-            if step_idx > 0 {
-                self.inner.step();
-            }
-            if step_idx >= n_discard {
-                let row = self.inner.position().clone().unsqueeze_dim::<2>(0);
-                out.inplace(|tensor| {
-                    tensor.slice_assign(
-                        [step_idx - n_discard..step_idx - n_discard + 1, 0..dim],
-                        row,
-                    )
-                });
-            }
-        }
-        out
+        let draws = self.inner.run(n_collect, n_discard);
+        let shape = [draws.nrows(), draws.ncols()];
+        Tensor::<B, 2>::from_data(
+            TensorData::new(draws.into_iter().collect(), shape),
+            TensorCreationOptions::<B>::float(),
+        )
     }
 
     /// Performs one NUTS update step, including tree expansion and adaptation updates.
@@ -445,15 +383,11 @@ where
     B: AutodiffBackend<FloatElem = T>,
     T: Float + Element + ElementConversion,
 {
-    let shape = arr.raw_dim();
-    let (mut data, offset) = arr.into_raw_vec_and_offset();
-    if let Some(offset) = offset {
-        if offset != 0 {
-            data.rotate_left(offset);
-        }
-    }
-    let td = TensorData::new(data, [shape[0], shape[1], shape[2]]);
-    Tensor::<B, 3>::from_data(td, TensorCreationOptions::<B>::float())
+    let (n_chains, n_collect, dim) = arr.dim();
+    Tensor::<B, 3>::from_data(
+        TensorData::new(arr.into_iter().collect(), [n_chains, n_collect, dim]),
+        TensorCreationOptions::<B>::float(),
+    )
 }
 
 #[cfg(test)]

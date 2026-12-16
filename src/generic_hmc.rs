@@ -342,17 +342,15 @@ where
 
             let ke_proposed = proposal_mom.quad_form_diag(mass_inv) * ke_half;
             let log_accept = (logp_proposed - logp_current) + (ke_current - ke_proposed);
-            let accept_p = if !log_accept.is_finite() {
+            let accept_p = if log_accept.is_nan() {
                 V::Scalar::zero()
-            } else if log_accept >= V::Scalar::zero() {
-                V::Scalar::one()
             } else {
-                log_accept.exp()
+                log_accept.exp().min(V::Scalar::one())
             };
             accept_sum = accept_sum + accept_p;
             if apply {
                 let ln_u: V::Scalar = self.rng.sample(StandardUniform).ln();
-                if ln_u <= log_accept {
+                if ln_u < log_accept {
                     self.positions[i].assign(proposal_pos);
                 }
             }
@@ -378,16 +376,6 @@ where
             momentum.add_scaled_assign(grad, half);
         }
         logp
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn positions(&self) -> &[V] {
-        &self.positions
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn rng_clone(&self) -> SmallRng {
-        self.rng.clone()
     }
 }
 
@@ -422,14 +410,13 @@ mod tests {
 
         let _ = sampler.run(0, 120);
 
-        let mass: Vec<f64> = sampler.mass.inv().iter().map(|&inv| 1.0 / inv).collect();
-        assert_eq!(mass.len(), 2);
-        assert!(mass[0].is_finite() && mass[0] > 0.0);
-        assert!(mass[1].is_finite() && mass[1] > 0.0);
+        // The target variances are 0.25 and 9.
+        let inv = sampler.mass.inv();
+        assert_eq!(inv.len(), 2);
+        assert!(inv.iter().all(|v| v.is_finite() && *v > 0.0));
         assert!(
-            mass[1] > mass[0] * 4.0,
-            "Expected warmup to learn a larger mass for the broader axis, got {:?}",
-            mass
+            inv[1] > inv[0] * 4.0,
+            "Expected the broader axis to get the larger inverse mass, got {inv:?}"
         );
     }
 }

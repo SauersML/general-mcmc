@@ -237,7 +237,8 @@ pub trait BatchVector: EuclideanVector {
 
     // --- Acceptance logic ---
 
-    /// Create acceptance mask: returns true where log_accept >= ln_u
+    /// Create acceptance mask: returns true where ln_u < log_accept. Strictly, because
+    /// u may be 0 and a proposal of probability 0 must still be refused.
     fn accept_mask(log_accept: &Self::Energy, ln_u: &Self::Energy) -> Self::Mask;
 }
 
@@ -307,17 +308,15 @@ where
     }
 
     fn mean_acceptance(log_accept: &T) -> T {
-        if !log_accept.is_finite() {
+        if log_accept.is_nan() {
             T::zero()
-        } else if *log_accept < T::zero() {
-            log_accept.exp()
         } else {
-            T::one()
+            Float::min(log_accept.exp(), T::one())
         }
     }
 
     fn accept_mask(log_accept: &T, ln_u: &T) -> bool {
-        *log_accept >= *ln_u
+        *log_accept > *ln_u
     }
 }
 
@@ -703,15 +702,12 @@ mod burn_impl {
             let values = data
                 .as_slice::<T>()
                 .expect("Expected batched log acceptance tensor to be dense");
-            let total = values.iter().copied().fold(T::zero(), |sum, value| {
-                if !value.is_finite() {
-                    sum
-                } else if value < T::zero() {
-                    sum + value.exp()
-                } else {
-                    sum + T::one()
-                }
-            });
+            let total = values
+                .iter()
+                .filter(|value| !Float::is_nan(**value))
+                .fold(T::zero(), |sum, &value| {
+                    sum + Float::min(Float::exp(value), T::one())
+                });
             total / T::from_usize(values.len()).unwrap()
         }
 
@@ -719,8 +715,7 @@ mod burn_impl {
             log_accept: &Tensor<B, 1>,
             ln_u: &Tensor<B, 1>,
         ) -> Tensor<B, 1, burn::tensor::Bool> {
-            // Returns true where log_accept >= ln_u
-            log_accept.clone().greater_equal(ln_u.clone())
+            log_accept.clone().greater(ln_u.clone())
         }
     }
 }

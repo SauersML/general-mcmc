@@ -438,7 +438,7 @@ You can find this example with some additional logging in [`examples/minimal_nut
   Depending on the number of parallel chains, dimensionality of your
   sample space and complexity of evaluating the unnormalized log density of
   your target distribution it might be more efficient to stick with the CPU (NdArray) backend.
-- By default, all features are **disabled**.
+- By default, only the `burn` feature is **enabled**.
 
 ## Progress Tracking and Statistics
 

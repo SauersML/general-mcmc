@@ -6,7 +6,7 @@ use ndarray::{Zip, concatenate, prelude::*};
 use num_traits::{Num, ToPrimitive};
 use rayon::prelude::*;
 use rustfft::{FftPlanner, num_complex::Complex};
-use std::{cmp::Ordering, error::Error};
+use std::error::Error;
 
 const ALPHA: f32 = 0.01;
 
@@ -16,18 +16,17 @@ const ALPHA: f32 = 0.01;
 /// - `n_params`: Number of parameters in the chain.
 /// - `n`: Number of steps taken.
 /// - `p_accept`: Acceptance probability.
-/// - `mean`: Mean of the parameters.
-/// - `mean_sq`: Mean of the squared parameters.
 /// - `last_state`: Last state of the chain.
-/// - `accept_queue`: Queue tracking acceptance history.
+/// - `mean`: Mean of the parameters.
+/// - `sum_sq`: Sum of the squared deviations from the mean.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChainTracker {
     n_params: usize,
     n: u64,
     p_accept: f32,
     last_state: Array1<f32>,
-    mean: Array1<f32>,    // n_params
-    mean_sq: Array1<f32>, // n_params
+    mean: Array1<f64>,   // n_params
+    sum_sq: Array1<f64>, // n_params
 }
 
 /// Statistics of an MCMC chain.
@@ -58,8 +57,6 @@ impl ChainTracker {
     where
         T: num_traits::ToPrimitive + Clone,
     {
-        let mean_sq = Array1::<f32>::zeros(n_params);
-        let mean = Array1::<f32>::zeros(n_params);
         let last_state = ArrayView1::from_shape(n_params, initial_state)
             .expect("Expected being able to convert initial state to a NdArray")
             .mapv(|x| {
@@ -72,8 +69,8 @@ impl ChainTracker {
             n: 0,
             p_accept: -1.0,
             last_state,
-            mean,
-            mean_sq,
+            mean: Array1::zeros(n_params),
+            sum_sq: Array1::zeros(n_params),
         }
     }
 
@@ -90,16 +87,9 @@ impl ChainTracker {
     {
         self.n += 1;
 
-        let n = self.n as f32;
-        let x_arr =
-            ndarray::ArrayView1::<T>::from_shape(self.n_params, x)?.mapv(|x| x.to_f32().unwrap());
-
-        self.mean = (self.mean.clone() * (n - 1.0) + x_arr.clone()) / n;
-        if self.n == 1 {
-            self.mean_sq = x_arr.pow2();
-        } else {
-            self.mean_sq = (self.mean_sq.clone() * (n - 1.0) + (x_arr.pow2())) / n;
-        };
+        let x = ndarray::ArrayView1::<T>::from_shape(self.n_params, x)?;
+        add_to_moments(self.n as f64, &x, &mut self.mean, &mut self.sum_sq);
+        let x_arr = x.mapv(|x| x.to_f32().unwrap());
 
         //  x_1 = (1 - a) x_0 + a x_1
         // <=> x_1 (1 - a) = (1 - a) x_0
@@ -128,14 +118,31 @@ impl ChainTracker {
     /// # Returns
     /// A `ChainStats` struct containing the current statistics.
     pub fn stats(&self) -> ChainStats {
-        let n = self.n as f32;
+        let dof = self.n as f64 - 1.0;
         ChainStats {
             n: self.n,
             p_accept: self.p_accept,
-            mean: self.mean.clone(),
-            sm2: (self.mean_sq.clone() - self.mean.pow2()) * n / (n - 1.0),
+            mean: self.mean.mapv(|x| x as f32),
+            sm2: self.sum_sq.mapv(|x| (x / dof) as f32),
         }
     }
+}
+
+/// Welford's update of a running mean and sum of squared deviations with the `n`-th
+/// observation. The mean of squares minus the squared mean would cancel to noise for
+/// a parameter whose mean is large against its spread.
+fn add_to_moments<T: ToPrimitive, D: Dimension>(
+    n: f64,
+    x: &ArrayView<T, D>,
+    mean: &mut Array<f64, D>,
+    sum_sq: &mut Array<f64, D>,
+) {
+    Zip::from(mean).and(sum_sq).and(x).for_each(|mean, sum_sq, x| {
+        let x = x.to_f64().unwrap();
+        let delta = x - *mean;
+        *mean += delta / n;
+        *sum_sq += delta * (x - *mean);
+    });
 }
 
 /// Computes the Potential Scale Reduction Factor (R-hat) for multiple chains.
@@ -193,7 +200,7 @@ fn withinvar_from_cs(chain_stats: &[&ChainStats]) -> (Array1<f32>, Array1<f32>) 
 /// # Fields
 /// - `n`: Number of steps taken.
 /// - `mean`: Mean of the parameters across chains.
-/// - `mean_sq`: Mean of the squared parameters across chains.
+/// - `sum_sq`: Sum of the squared deviations from each chain's mean.
 /// - `n_chains`: Number of chains.
 /// - `n_params`: Number of parameters.
 #[derive(Debug, Clone, PartialEq)]
@@ -201,8 +208,8 @@ pub struct MultiChainTracker {
     n: usize,
     pub p_accept: f32,
     last_state: Array2<f32>,
-    mean: Array2<f32>,    // n_chains x n_params
-    mean_sq: Array2<f32>, // n_chains x n_params
+    mean: Array2<f64>,   // n_chains x n_params
+    sum_sq: Array2<f64>, // n_chains x n_params
     n_chains: usize,
     n_params: usize,
 }
@@ -217,13 +224,12 @@ impl MultiChainTracker {
     /// # Returns
     /// A new `MultiChainTracker` instance.
     pub fn new(n_chains: usize, n_params: usize) -> Self {
-        let mean_sq = Array2::<f32>::zeros((n_chains, n_params));
         Self {
             n: 0,
             p_accept: 0.0,
             last_state: Array2::<f32>::zeros((n_chains, n_params)),
-            mean: Array2::<f32>::zeros((n_chains, n_params)),
-            mean_sq,
+            mean: Array2::zeros((n_chains, n_params)),
+            sum_sq: Array2::zeros((n_chains, n_params)),
             n_chains,
             n_params,
         }
@@ -246,16 +252,9 @@ impl MultiChainTracker {
     {
         self.n += 1;
 
-        let n = self.n as f32;
-        let x_arr = ndarray::ArrayView2::<T>::from_shape((self.n_chains, self.n_params), x)?
-            .mapv(|x| x.to_f32().unwrap());
-
-        self.mean = (self.mean.clone() * (n - 1.0) + x_arr.clone()) / n;
-        if self.n == 1 {
-            self.mean_sq = x_arr.pow2();
-        } else {
-            self.mean_sq = (self.mean_sq.clone() * (n - 1.0) + (x_arr.pow2())) / n;
-        };
+        let x = ndarray::ArrayView2::<T>::from_shape((self.n_chains, self.n_params), x)?;
+        add_to_moments(self.n as f64, &x, &mut self.mean, &mut self.sum_sq);
+        let x_arr = x.mapv(|x| x.to_f32().unwrap());
 
         // Update self.p_accept and last state
         self.p_accept = ndarray::Zip::from(x_arr.rows())
@@ -314,48 +313,48 @@ impl MultiChainTracker {
     /// An array containing the R-hat values for each parameter, or an error if computation fails.
     pub fn rhat(&self) -> Result<Array1<f32>, Box<dyn Error>> {
         let (within, var) = self.within_and_var()?;
-        let rhat = (var / within).sqrt();
-        Ok(rhat)
+        Ok((var / within).mapv(|x| x.sqrt() as f32))
     }
 
-    fn within_and_var(&self) -> Result<(Array1<f32>, Array1<f32>), Box<dyn Error>> {
+    fn within_and_var(&self) -> Result<(Array1<f64>, Array1<f64>), Box<dyn Error>> {
         let mean_chain = self
             .mean
             .mean_axis(Axis(0))
             .ok_or("Mean reduction across chains for mean failed.")?;
-        let n_chains = self.mean.shape()[0] as f32;
-        let n = self.n as f32;
+        let n_chains = self.n_chains as f64;
+        let n = self.n as f64;
         let fac = n / (n_chains - 1.0);
         let between = (self.mean.clone() - mean_chain.insert_axis(Axis(0)))
             .pow2()
             .sum_axis(Axis(0))
             * fac;
-        let sm2 = (self.mean_sq.clone() - self.mean.pow2()) * n / (n - 1.0);
-        let within = sm2
+        let within = (&self.sum_sq / (n - 1.0))
             .mean_axis(Axis(0))
-            .ok_or("Mean reduction across chains for mean of squares failed.")?;
+            .ok_or("Mean reduction across chains for the variances failed.")?;
         let var = within.clone() * ((n - 1.0) / n) + between * (1.0 / n);
         Ok((within, var))
     }
 }
 
-/// Computes basic statistics from
-pub fn basic_stats(name: &str, mut data: Array1<f64>) -> BasicStats {
-    data.as_slice_mut()
-        .unwrap()
-        .sort_by(|a, b| match b.partial_cmp(a) {
-            Some(x) => x,
-            None => Ordering::Equal,
-        });
-    let (min, median, max) = (
-        *data
-            .last()
-            .expect("Expected getting first element from ess array succeed"),
-        data[data.len() / 2],
-        *data
-            .first()
-            .expect("Expected getting last element from ess array succeed"),
-    );
+/// Summarizes `data`. One NaN makes every statistic NaN: a coordinate without a
+/// diagnostic must not leave the others looking converged.
+pub fn basic_stats(name: &str, data: Array1<f64>) -> BasicStats {
+    let mut sorted = data.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    assert!(n > 0, "basic_stats needs at least one value");
+    let (min, median, max) = if sorted.iter().any(|x| x.is_nan()) {
+        (f64::NAN, f64::NAN, f64::NAN)
+    } else {
+        let median = if n % 2 == 1 {
+            sorted[n / 2]
+        } else {
+            // Equal neighbours, infinite ones included, are their own midpoint.
+            let (low, high) = (sorted[n / 2 - 1], sorted[n / 2]);
+            if low == high { low } else { 0.5 * (low + high) }
+        };
+        (sorted[0], median, sorted[n - 1])
+    };
     let mean = data.mean().expect("Expected computing mean ess to succeed");
     let std = data.std(1.0);
     BasicStats {
@@ -444,12 +443,20 @@ fn splitcat(sample: ArrayView3<f64>) -> Array3<f64> {
 /// - An array of split-R-hat values for each parameter
 /// - An array of ESS values for each parameter
 ///
+/// Both are NaN when there are no chains or fewer than four observations, since each
+/// half of a chain then has no variance.
+///
 /// # References
 /// - STAN Reference Manual, Section on R-hat and Effective Sample Size
 pub fn split_rhat_mean_ess<T>(sample: ArrayView3<T>) -> (Array1<f64>, Array1<f64>)
 where
     T: ToPrimitive + Clone,
 {
+    let (n_chains, n_steps, n_params) = sample.dim();
+    if n_chains == 0 || n_steps < 4 {
+        let undefined = Array1::from_elem(n_params, f64::NAN);
+        return (undefined.clone(), undefined);
+    }
     let sample_f64 = sample.mapv(|x| x.to_f64().unwrap());
     let splitted = splitcat(sample_f64.view()); // shape: (2c, n/2, p)
     let (within, var) = withinvar(splitted.view());
@@ -461,9 +468,9 @@ where
 
 fn rhat(within: ArrayView1<f64>, var: ArrayView1<f64>) -> Array1<f64> {
     Zip::from(&within).and(&var).map_collect(|&w, &v| {
-        if w.abs() <= f64::EPSILON && v.abs() <= f64::EPSILON {
+        if w == 0.0 && v == 0.0 {
             1.0
-        } else if w.abs() <= f64::EPSILON {
+        } else if w == 0.0 {
             f64::INFINITY
         } else {
             (v / w).sqrt()
@@ -487,9 +494,17 @@ fn withinvar(sample: ArrayView3<f64>) -> (Array1<f64>, Array1<f64>) {
         .map(|param_idx| {
             let data_p = sample.slice(s![.., .., param_idx]);
 
-            // chain means => shape (2c,)
-            let chain_means = data_p.mean_axis(Axis(1)).unwrap();
-            let overall_mean = chain_means.mean().unwrap();
+            // chain means => shape (2c,). The mean of equal draws is that draw exactly,
+            // so that a constant parameter has variance 0 and not rounding noise.
+            let mean = |x: ArrayView1<f64>| {
+                if x.iter().all(|v| *v == x[0]) {
+                    x[0]
+                } else {
+                    x.mean().unwrap()
+                }
+            };
+            let chain_means = data_p.map_axis(Axis(1), mean);
+            let overall_mean = mean(chain_means.view());
 
             // B => between chain var
             //   = (n/2 / (2c - 1)) * sum( (chain_means - overall_mean)^2 )
@@ -564,7 +579,7 @@ fn ess(sample: ArrayView3<f64>, within: ArrayView1<f64>, var: ArrayView1<f64>) -
         .map(|d| {
             let w = within[d];
             let v = var[d];
-            if w.abs() <= f64::EPSILON && v.abs() <= f64::EPSILON {
+            if w == 0.0 && v == 0.0 {
                 return total_draws;
             }
             if !v.is_finite() || v <= 0.0 {
@@ -933,6 +948,63 @@ mod tests {
         let collected = collect_rhat(refs.as_slice());
         let tracked = psr.rhat().unwrap();
         assert_abs_diff_eq!(collected, tracked, epsilon = 1e-6);
+    }
+
+    /// Draws of two chains, `offset` apart, on a parameter of spread 1e-9.
+    fn tiny_scale_sample(offset: f64) -> Array3<f64> {
+        let mut rng = SmallRng::seed_from_u64(1);
+        Array3::from_shape_fn((2, 100, 1), |(chain, _, _)| {
+            1e-9 * (rng.random::<f64>() + chain as f64 * offset)
+        })
+    }
+
+    #[test]
+    fn split_rhat_does_not_depend_on_the_scale_of_a_parameter() {
+        for offset in [0.0, 5.0] {
+            let tiny = tiny_scale_sample(offset);
+            let (rhat, ess) = split_rhat_mean_ess(tiny.view());
+            let (rhat_unit, ess_unit) = split_rhat_mean_ess((&tiny * 1e9).view());
+            assert_abs_diff_eq!(rhat, rhat_unit, epsilon = 1e-9);
+            assert_abs_diff_eq!(ess, ess_unit, epsilon = 1e-6);
+        }
+        let (rhat, _) = split_rhat_mean_ess(tiny_scale_sample(5.0).view());
+        assert!(rhat[0] > 2.0, "separated chains got R-hat {}", rhat[0]);
+    }
+
+    #[test]
+    fn constant_draws_have_no_variance_whatever_their_value() {
+        let sample = Array3::from_elem((3, 11, 1), 0.1_f64);
+        let (rhat, ess) = split_rhat_mean_ess(sample.view());
+        assert_eq!((rhat[0], ess[0]), (1.0, 30.0));
+    }
+
+    #[test]
+    fn too_few_draws_give_nan_diagnostics() {
+        for n in 0..4 {
+            let stats = RunStats::from(Array3::<f64>::zeros((2, n, 3)).view());
+            assert!(stats.max_rhat().is_nan() && stats.min_ess().is_nan());
+        }
+    }
+
+    #[test]
+    fn basic_stats_summarizes_even_counts_and_nan() {
+        let stats = basic_stats("x", array![4.0, 1.0, 3.0, 2.0]);
+        assert_eq!((stats.min, stats.median, stats.max), (1.0, 2.5, 4.0));
+        let stats = basic_stats("x", array![1.0, f64::NAN, 3.0]);
+        assert!(stats.min.is_nan() && stats.median.is_nan() && stats.max.is_nan());
+    }
+
+    #[test]
+    fn trackers_resolve_the_variance_of_a_parameter_far_from_zero() {
+        let mut chain = ChainTracker::new(1, &[1e6]);
+        let mut multi = MultiChainTracker::new(2, 1);
+        for i in 0..1000 {
+            let x = 1e6 + (i % 2) as f64;
+            chain.step(&[x]).unwrap();
+            multi.step(&[x, x]).unwrap();
+        }
+        assert_abs_diff_eq!(chain.stats().sm2[0], 250.0 / 999.0, epsilon = 1e-6);
+        assert_abs_diff_eq!(multi.max_rhat().unwrap(), 0.9995, epsilon = 1e-5);
     }
 
     #[test]

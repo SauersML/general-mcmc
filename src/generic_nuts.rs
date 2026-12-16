@@ -1,11 +1,9 @@
 //! Backend-agnostic No-U-Turn Sampler (NUTS) core.
 
+use crate::core::spawn_progress_bars;
 use crate::euclidean::EuclideanVector;
 use crate::generic_hmc::HamiltonianTarget;
-use crate::stats::{
-    ChainStats, ChainTracker, RunStats, collect_rhat, max_skipnan, split_rhat_mean_ess,
-};
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use crate::stats::{ChainStats, ChainTracker, RunStats, split_rhat_mean_ess};
 use ndarray::{Array2, Array3, ArrayView1, ArrayView2, ArrayView3, Axis, s};
 use num_traits::{Float, FromPrimitive, One, ToPrimitive, Zero};
 use rand::distr::Distribution as RandDistribution;
@@ -237,14 +235,21 @@ struct MassMatrixWarmup<S: Float> {
 
 impl<S: Float + FromPrimitive> MassMatrixWarmup<S> {
     fn new(dim: usize, config: NUTSMassMatrixConfig, dense: bool) -> Self {
-        let start_buffer = config.start_buffer.max(1);
-        let window_len = config.initial_window.max(10);
-        Self {
+        let mut warmup = Self {
             config,
-            next_window_end: start_buffer + window_len,
-            window_len,
+            next_window_end: 0,
+            window_len: 0,
             running: RunningCov::new(dim, dense),
-        }
+        };
+        warmup.restart();
+        warmup
+    }
+
+    /// Returns to the first window, as every new warmup starts.
+    fn restart(&mut self) {
+        self.window_len = self.config.initial_window.max(10);
+        self.next_window_end = self.config.start_buffer.max(1) + self.window_len;
+        self.running.reset();
     }
 
     fn should_collect(&self, m: usize, n_warmup: usize) -> bool {
@@ -257,16 +262,29 @@ impl<S: Float + FromPrimitive> MassMatrixWarmup<S> {
         m < n_warmup.saturating_sub(self.config.end_buffer)
     }
 
+    /// Whether transition `m` ends a window. Each window is twice as long as the
+    /// one before. A window that the next one would not fit behind runs to the end
+    /// of collection instead, so the metric that sampling keeps rests on the
+    /// longest window and never on a short remainder.
     fn note_if_window_end(&mut self, m: usize, n_warmup: usize) -> bool {
         if !self.should_collect(m, n_warmup) {
             return false;
         }
-        if m >= self.next_window_end || m + 1 >= n_warmup.saturating_sub(self.config.end_buffer) {
-            self.next_window_end = self.next_window_end.saturating_add(self.window_len);
-            self.window_len = (self.window_len.saturating_mul(2)).min(400);
+        let last = n_warmup - self.config.end_buffer - 1;
+        if m == last {
             return true;
         }
-        false
+        if m < self.next_window_end {
+            return false;
+        }
+        let next_len = self.window_len.saturating_mul(2);
+        if last - m < next_len {
+            self.next_window_end = last;
+            return false;
+        }
+        self.window_len = next_len;
+        self.next_window_end = m + next_len;
+        true
     }
 }
 
@@ -509,10 +527,9 @@ where
         Self { chains }
     }
 
-    pub(crate) fn chains_mut(&mut self) -> &mut [GenericNUTSChain<V, Target>] {
-        &mut self.chains
-    }
-
+    /// Runs every chain in parallel and returns `n_collect` draws from each, after
+    /// `n_discard` transitions that adapt the step size and the metric. The state a
+    /// chain starts from counts as its first draw when `n_discard` is 0.
     pub fn run(&mut self, n_collect: usize, n_discard: usize) -> Array3<V::Scalar> {
         let chain_samples: Vec<Array2<V::Scalar>> = self
             .chains
@@ -534,99 +551,7 @@ where
             txs.push(tx);
         });
 
-        let progress_handle = thread::spawn(move || {
-            let sleep_ms = Duration::from_millis(250);
-            let timeout_ms = Duration::from_millis(0);
-            let multi = MultiProgress::new();
-
-            let pb_style = ProgressStyle::default_bar()
-                .template("{prefix:8} {bar:40.cyan/blue} {pos}/{len} ({eta}) | {msg}")
-                .unwrap()
-                .progress_chars("=>-");
-            let total: u64 = (n_collect + n_discard).try_into().unwrap();
-
-            let global_pb = multi.add(ProgressBar::new((rxs.len() as u64) * total));
-            global_pb.set_style(pb_style.clone());
-            global_pb.set_prefix("Global");
-
-            let mut active: Vec<(usize, ProgressBar)> = (0..rxs.len().min(5))
-                .map(|chain_idx| {
-                    let pb = multi.add(ProgressBar::new(total));
-                    pb.set_style(pb_style.clone());
-                    pb.set_prefix(format!("Chain {chain_idx}"));
-                    (chain_idx, pb)
-                })
-                .collect();
-            let mut next_active = active.len();
-            let mut n_finished = 0;
-            let mut most_recent = vec![None; rxs.len()];
-
-            loop {
-                for (i, rx) in rxs.iter().enumerate() {
-                    while let Ok(stats) = rx.recv_timeout(timeout_ms) {
-                        most_recent[i] = Some(stats)
-                    }
-                }
-
-                let mut to_replace = vec![false; active.len()];
-                let mut avg_p_accept = 0.0;
-                let mut n_available_stats = 0.0;
-                for (vec_idx, (i, pb)) in active.iter().enumerate() {
-                    if let Some(stats) = &most_recent[*i] {
-                        pb.set_position(stats.n);
-                        pb.set_message(format!("p(accept)≈{:.2}", stats.p_accept));
-                        avg_p_accept += stats.p_accept;
-                        n_available_stats += 1.0;
-
-                        if stats.n == total {
-                            to_replace[vec_idx] = true;
-                            n_finished += 1;
-                        }
-                    }
-                }
-                if n_available_stats > 0.0 {
-                    avg_p_accept /= n_available_stats;
-                }
-
-                let mut total_progress = 0;
-                for stats in most_recent.iter().flatten() {
-                    total_progress += stats.n;
-                }
-                global_pb.set_position(total_progress);
-                let valid: Vec<&ChainStats> = most_recent.iter().flatten().collect();
-                if valid.len() >= 2 {
-                    let rhats = collect_rhat(valid.as_slice());
-                    let max = max_skipnan(&rhats);
-                    global_pb.set_message(format!(
-                        "p(accept)≈{:.2} max(rhat)≈{:.2}",
-                        avg_p_accept, max
-                    ))
-                }
-
-                let mut to_remove = vec![];
-                for (i, replace) in to_replace.iter().enumerate() {
-                    if *replace && next_active < most_recent.len() {
-                        let pb = multi.add(ProgressBar::new(total));
-                        pb.set_style(pb_style.clone());
-                        pb.set_prefix(format!("Chain {next_active}"));
-                        active[i] = (next_active, pb);
-                        next_active += 1;
-                    } else if *replace {
-                        to_remove.push(i);
-                    }
-                }
-
-                to_remove.sort();
-                for i in to_remove.iter().rev() {
-                    active.remove(*i);
-                }
-
-                if n_finished >= most_recent.len() {
-                    break;
-                }
-                std::thread::sleep(sleep_ms);
-            }
-        });
+        let progress_handle = spawn_progress_bars(rxs, (n_collect + n_discard) as u64);
 
         let chain_sample: Vec<Array2<V::Scalar>> = thread::scope(|s| {
             let handles: Vec<thread::ScopedJoinHandle<Array2<V::Scalar>>> = chains
@@ -842,8 +767,7 @@ where
 
     pub fn set_seed(mut self, seed: u64) -> Self {
         for (i, chain) in self.chains.iter_mut().enumerate() {
-            let chain_seed = seed + i as u64 + 1;
-            chain.rng = SmallRng::seed_from_u64(chain_seed);
+            chain.rng = SmallRng::seed_from_u64(seed.wrapping_add(i as u64 + 1));
         }
         self
     }
@@ -858,9 +782,12 @@ where
     target: Arc<Target>,
     position: V,
     target_accept_p: V::Scalar,
-    epsilon: V::Scalar,
+    /// Step size of the next transition, `None` until one has been found.
+    epsilon: Option<V::Scalar>,
+    /// Transitions since the current run began, compared with `n_discard`.
+    transition: usize,
+    /// Transitions since dual averaging last restarted.
     m: usize,
-    n_collect: usize,
     n_discard: usize,
     gamma: V::Scalar,
     t_0: usize,
@@ -903,7 +830,6 @@ where
     ) -> Self {
         let mut thread_rng = rand::rng();
         let rng = SmallRng::from_rng(&mut thread_rng);
-        let epsilon = -V::Scalar::one();
         let dim = initial_position.len();
         let adaptation = if mass_config.adaptation == MassMatrixAdaptation::Dense
             && dim > mass_config.dense_max_dim
@@ -931,14 +857,14 @@ where
             target,
             position: initial_position,
             target_accept_p,
-            epsilon,
+            epsilon: None,
+            transition: 0,
             m: 0,
-            n_collect: 0,
             n_discard: 0,
             gamma: V::Scalar::from_f64(0.05).unwrap(),
             t_0: 10,
             kappa: V::Scalar::from_f64(0.75).unwrap(),
-            mu: (V::Scalar::from_f64(10.0).unwrap() * V::Scalar::one()).ln(),
+            mu: V::Scalar::zero(),
             epsilon_bar: V::Scalar::one(),
             h_bar: V::Scalar::zero(),
             mass_matrix,
@@ -957,18 +883,23 @@ where
         &self.position
     }
 
+    /// [`GenericNUTS::run`] for this chain alone.
     pub fn run(&mut self, n_collect: usize, n_discard: usize) -> Array2<V::Scalar> {
-        let (dim, mut sample) = self.init_chain(n_collect, n_discard);
+        self.begin_run(n_discard);
+        let dim = self.position.len();
+        let mut sample = Array2::<V::Scalar>::zeros((n_collect, dim));
         let mut scratch = vec![V::Scalar::zero(); dim];
-
-        for m in 1..(n_collect + n_discard) {
+        for _ in 0..n_discard {
             self.step();
-
-            if m >= n_discard {
-                self.position.write_to_slice(&mut scratch);
-                let view = ArrayView1::from(&scratch);
-                sample.slice_mut(s![m - n_discard, ..]).assign(&view);
+        }
+        for i in 0..n_collect {
+            if i > 0 {
+                self.step();
             }
+            self.position.write_to_slice(&mut scratch);
+            sample
+                .slice_mut(s![i, ..])
+                .assign(&ArrayView1::from(&scratch));
         }
         sample
     }
@@ -979,7 +910,9 @@ where
         n_discard: usize,
         tx: Sender<ChainStats>,
     ) -> Result<Array2<V::Scalar>, Box<dyn Error>> {
-        let (dim, mut sample) = self.init_chain(n_collect, n_discard);
+        self.begin_run(n_discard);
+        let dim = self.position.len();
+        let mut sample = Array2::<V::Scalar>::zeros((n_collect, dim));
         let mut scratch = vec![V::Scalar::zero(); dim];
         self.position.write_to_slice(&mut scratch);
 
@@ -1017,37 +950,17 @@ where
         Ok(sample)
     }
 
-    fn init_chain(&mut self, n_collect: usize, n_discard: usize) -> (usize, Array2<V::Scalar>) {
-        let dim = self.init_chain_state(n_collect, n_discard);
-
-        let mut sample = Array2::<V::Scalar>::zeros((n_collect, dim));
-        let mut scratch = vec![V::Scalar::zero(); dim];
-        self.position.write_to_slice(&mut scratch);
-        let view = ArrayView1::from(&scratch);
-        sample.slice_mut(s![0, ..]).assign(&view);
-
-        (dim, sample)
-    }
-
-    pub(crate) fn init_chain_state(&mut self, n_collect: usize, n_discard: usize) -> usize {
-        let dim = self.position.len();
-        self.n_collect = n_collect;
+    /// Starts a run whose first `n_discard` transitions adapt. A run without
+    /// warmup keeps the step size and metric of the run before it.
+    fn begin_run(&mut self, n_discard: usize) {
         self.n_discard = n_discard;
-        self.m = 0;
-
-        let mut mom_0 = self.position.zeros_like();
-        let mut mom_buf = vec![V::Scalar::zero(); dim];
-        self.mass_matrix
-            .sample_momentum(&mut self.rng, &mut mom_buf);
-        mom_0.read_from_slice(&mom_buf);
+        self.transition = 0;
         if let Some(warmup) = self.mass_warmup.as_mut() {
-            warmup.running.reset();
+            warmup.restart();
         }
-        if V::Scalar::abs(self.epsilon + V::Scalar::one()) <= V::Scalar::epsilon() {
-            self.epsilon = find_reasonable_epsilon(&self.position, &mom_0, self.target.as_ref());
+        if n_discard > 0 {
+            self.restart_step_size_adaptation();
         }
-        self.mu = (V::Scalar::from_f64(10.0).unwrap() * self.epsilon).ln();
-        dim
     }
 
     pub fn step(&mut self) {
@@ -1095,7 +1008,7 @@ where
     /// `end_warmup`.
     fn begin_open_warmup(&mut self) {
         self.mass_warmup = None;
-        self.n_collect = 0;
+        self.transition = 0;
         self.n_discard = usize::MAX;
         self.restart_step_size_adaptation();
     }
@@ -1108,14 +1021,15 @@ where
         self.mass_matrix
             .sample_momentum(&mut self.rng, &mut probe_buf);
         probe.read_from_slice(&probe_buf);
-        self.epsilon = find_reasonable_epsilon_with_mass(
+        let epsilon = find_reasonable_epsilon_with_mass(
             &self.position,
             &probe,
             self.target.as_ref(),
             &self.mass_matrix,
         );
-        self.mu = (V::Scalar::from_f64(10.0).unwrap() * self.epsilon).ln();
-        self.epsilon_bar = self.epsilon;
+        self.epsilon = Some(epsilon);
+        self.mu = (V::Scalar::from_f64(10.0).unwrap() * epsilon).ln();
+        self.epsilon_bar = epsilon;
         self.h_bar = V::Scalar::zero();
         self.m = 0;
     }
@@ -1139,8 +1053,8 @@ where
 
     /// Freezes the dual-averaged step size for every later transition.
     fn end_warmup(&mut self) {
-        self.n_discard = self.m;
-        self.epsilon = self.epsilon_bar;
+        self.n_discard = self.transition;
+        self.epsilon = Some(self.epsilon_bar);
     }
 
     /// Runs `n` transitions with adaptation frozen and returns the positions they
@@ -1162,7 +1076,14 @@ where
     /// One NUTS transition. Returns its acceptance statistic `alpha / n_alpha`, the
     /// quantity dual averaging steers toward `target_accept_p`.
     fn step_accept(&mut self) -> V::Scalar {
-        self.m += 1;
+        let epsilon = match self.epsilon {
+            Some(epsilon) => epsilon,
+            None => {
+                self.restart_step_size_adaptation();
+                self.epsilon_bar
+            }
+        };
+        self.transition += 1;
 
         let dim = self.position.len();
         let mut mom_0 = self.position.zeros_like();
@@ -1215,7 +1136,7 @@ where
                     logu,
                     v,
                     j,
-                    self.epsilon,
+                    epsilon,
                     self.target.as_ref(),
                     &self.mass_matrix,
                     joint,
@@ -1251,7 +1172,7 @@ where
                     logu,
                     v,
                     j,
-                    self.epsilon,
+                    epsilon,
                     self.target.as_ref(),
                     &self.mass_matrix,
                     joint,
@@ -1279,55 +1200,55 @@ where
             n += n_prime;
 
             s = s_prime
-                && stop_criterion_with_mass(
-                    position_minus.clone(),
-                    position_plus.clone(),
-                    mom_minus.clone(),
-                    mom_plus.clone(),
-                    &self.mass_matrix,
+                && no_u_turn(
+                    &position_minus,
+                    &position_plus,
+                    &mom_minus,
+                    &mom_plus,
                 );
             j += 1
         }
 
         let accept =
             alpha / V::Scalar::from_usize(n_alpha).expect("successful conversion of n_alpha");
-        let mut eta = V::Scalar::one()
-            / V::Scalar::from_usize(self.m + self.t_0).expect("successful conversion of m + t_0");
-        self.h_bar = (V::Scalar::one() - eta) * self.h_bar + eta * (self.target_accept_p - accept);
-        if self.m <= self.n_discard {
-            let m = V::Scalar::from_usize(self.m).expect("successful conversion of m");
-            self.epsilon = (self.mu - m.sqrt() / self.gamma * self.h_bar).exp();
-            eta = m.powf(-self.kappa);
-            self.epsilon_bar =
-                ((V::Scalar::one() - eta) * self.epsilon_bar.ln() + eta * self.epsilon.ln()).exp();
-
-            if let Some(warmup) = self.mass_warmup.as_mut()
-                && warmup.should_collect(self.m, self.n_discard)
-            {
-                let mut q = vec![V::Scalar::zero(); dim];
-                self.position.write_to_slice(&mut q);
-                warmup.running.update(&q);
-                if warmup.note_if_window_end(self.m, self.n_discard)
-                    && let Some(updated) = maybe_update_mass_matrix(&self.mass_matrix, warmup)
-                {
-                    self.mass_matrix = updated;
-                    let mut probe = self.position.zeros_like();
-                    let mut probe_buf = vec![V::Scalar::zero(); dim];
-                    self.mass_matrix
-                        .sample_momentum(&mut self.rng, &mut probe_buf);
-                    probe.read_from_slice(&probe_buf);
-                    self.epsilon =
-                        find_reasonable_epsilon(&self.position, &probe, self.target.as_ref());
-                    self.mu = (V::Scalar::from_f64(10.0).unwrap() * self.epsilon).ln();
-                    self.epsilon_bar = self.epsilon;
-                    self.h_bar = V::Scalar::zero();
-                    warmup.running.reset();
-                }
-            }
-        } else {
-            self.epsilon = self.epsilon_bar;
+        if self.transition <= self.n_discard {
+            self.adapt(accept);
         }
         accept
+    }
+
+    /// Updates the step size by dual averaging after a warmup transition, and the
+    /// metric at the end of a window. Warmup's last transition freezes the averaged
+    /// step size.
+    fn adapt(&mut self, accept: V::Scalar) {
+        self.m += 1;
+        let one = V::Scalar::one();
+        let m = V::Scalar::from_usize(self.m).expect("successful conversion of m");
+        let eta = one
+            / V::Scalar::from_usize(self.m + self.t_0).expect("successful conversion of m + t_0");
+        self.h_bar = (one - eta) * self.h_bar + eta * (self.target_accept_p - accept);
+        let log_epsilon = self.mu - m.sqrt() / self.gamma * self.h_bar;
+        let eta = m.powf(-self.kappa);
+        self.epsilon = Some(log_epsilon.exp());
+        self.epsilon_bar = ((one - eta) * self.epsilon_bar.ln() + eta * log_epsilon).exp();
+
+        if let Some(warmup) = self.mass_warmup.as_mut()
+            && warmup.should_collect(self.transition, self.n_discard)
+        {
+            let mut q = vec![V::Scalar::zero(); self.position.len()];
+            self.position.write_to_slice(&mut q);
+            warmup.running.update(&q);
+            if warmup.note_if_window_end(self.transition, self.n_discard)
+                && let Some(updated) = maybe_update_mass_matrix(&self.mass_matrix, warmup)
+            {
+                warmup.running.reset();
+                self.mass_matrix = updated;
+                self.restart_step_size_adaptation();
+            }
+        }
+        if self.transition == self.n_discard {
+            self.epsilon = Some(self.epsilon_bar);
+        }
     }
 }
 
@@ -1739,7 +1660,7 @@ where
     scratch.iter().all(|x: &V::Scalar| x.is_finite())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn find_reasonable_epsilon<V, Target>(
     position: &V,
     mom: &V,
@@ -1790,6 +1711,10 @@ where
 
     while !ulogp_prime.is_finite() || !all_real_vec(&grad_prime) {
         k = k * half;
+        assert!(
+            k > V::Scalar::zero(),
+            "no leapfrog step from the current position reaches a finite log density and gradient"
+        );
         position_prime.assign(position);
         mom_prime.assign(mom);
         grad_prime.assign(&grad);
@@ -1890,7 +1815,14 @@ where
         let mom_plus = mom_prime.clone();
         let grad_minus = grad_prime.clone();
         let grad_plus = grad_prime.clone();
-        let alpha_prime = V::Scalar::one().min((joint - joint_0).exp());
+        let ratio = (joint - joint_0).exp();
+        // `min` would turn a NaN density into certain acceptance, and dual averaging
+        // would lengthen the step that left the target's support.
+        let alpha_prime = if ratio.is_nan() {
+            V::Scalar::zero()
+        } else {
+            ratio.min(V::Scalar::one())
+        };
         let n_alpha_prime = 1_usize;
         (
             position_minus,
@@ -2000,11 +1932,11 @@ where
 
             s_prime = s_prime
                 && s_prime_2
-                && stop_criterion(
-                    position_minus.clone(),
-                    position_plus.clone(),
-                    mom_minus.clone(),
-                    mom_plus.clone(),
+                && no_u_turn(
+                    &position_minus,
+                    &position_plus,
+                    &mom_minus,
+                    &mom_plus,
                 );
             alpha_prime = alpha_prime + alpha_prime_2;
             n_alpha_prime += n_alpha_prime_2;
@@ -2027,47 +1959,22 @@ where
     }
 }
 
-pub(crate) fn stop_criterion<V>(
-    position_minus: V,
-    position_plus: V,
-    mom_minus: V,
-    mom_plus: V,
-) -> bool
+/// Whether the trajectory between two endpoints still moves apart at both ends,
+/// `(q+ - q-) . p >= 0` for either end's momentum.
+///
+/// This is the change of the squared distance in the metric `M`, since the velocity
+/// is `M^-1 p`, so it does not depend on the units of the coordinates. Every
+/// subtree must face the same test as the whole tree: the draws keep the target
+/// distribution only if a trajectory grown from any of its states would have
+/// stopped at the same subtrees.
+fn no_u_turn<V>(position_minus: &V, position_plus: &V, mom_minus: &V, mom_plus: &V) -> bool
 where
     V: EuclideanVector,
-    V::Scalar: Float + FromPrimitive,
+    V::Scalar: Float,
 {
-    let mass_matrix = MassMatrix::identity(position_minus.len());
-    stop_criterion_with_mass(
-        position_minus,
-        position_plus,
-        mom_minus,
-        mom_plus,
-        &mass_matrix,
-    )
-}
-
-fn stop_criterion_with_mass<V>(
-    position_minus: V,
-    position_plus: V,
-    mom_minus: V,
-    mom_plus: V,
-    mass_matrix: &MassMatrix<V::Scalar>,
-) -> bool
-where
-    V: EuclideanVector,
-    V::Scalar: Float + FromPrimitive,
-{
-    // Use proper subtraction to match original Tensor semantics
     let mut diff = position_plus.clone();
-    diff.sub_assign(&position_minus);
-    let mut vel_minus = mom_minus.zeros_like();
-    let mut vel_plus = mom_plus.zeros_like();
-    apply_inv_mass(mass_matrix, &mom_minus, &mut vel_minus);
-    apply_inv_mass(mass_matrix, &mom_plus, &mut vel_plus);
-    let dot_minus = diff.dot(&vel_minus);
-    let dot_plus = diff.dot(&vel_plus);
-    dot_minus >= V::Scalar::zero() && dot_plus >= V::Scalar::zero()
+    diff.sub_assign(position_minus);
+    diff.dot(mom_minus) >= V::Scalar::zero() && diff.dot(mom_plus) >= V::Scalar::zero()
 }
 
 fn leapfrog_with_mass<V, Target>(
@@ -2097,8 +2004,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        AdaptiveWarmupError, GenericNUTS, MassMatrix, MassMatrixAdaptation, MassMatrixWarmup,
-        MixingTargets, NUTSMassMatrixConfig, WindowMoments, maybe_update_mass_matrix,
+        AdaptiveWarmupError, GenericNUTS, GenericNUTSChain, MassMatrix, MassMatrixAdaptation,
+        MassMatrixWarmup, MixingTargets, NUTSMassMatrixConfig, WindowMoments, maybe_update_mass_matrix,
         pooled_metric, stationarity_boundary,
     };
     use crate::generic_hmc::HamiltonianTarget;
@@ -2114,6 +2021,35 @@ mod tests {
         fn logp_and_grad(&self, position: &Array1<f64>, grad: &mut Array1<f64>) -> f64 {
             grad.assign(&position.mapv(|x| -x));
             -0.5 * position.dot(position)
+        }
+    }
+
+    /// Independent centred Gaussians with standard deviations `sd`.
+    #[derive(Clone)]
+    struct Scaled {
+        sd: Vec<f64>,
+    }
+
+    impl HamiltonianTarget<Array1<f64>> for Scaled {
+        fn logp_and_grad(&self, position: &Array1<f64>, grad: &mut Array1<f64>) -> f64 {
+            let mut logp = 0.0;
+            for (i, sd) in self.sd.iter().enumerate() {
+                let z = position[i] / sd;
+                grad[i] = -z / sd;
+                logp -= 0.5 * z * z;
+            }
+            logp
+        }
+    }
+
+    /// The density `(1 - x^2)^3` on (-1, 1). Its logarithm is NaN outside.
+    struct Bounded;
+
+    impl HamiltonianTarget<Array1<f64>> for Bounded {
+        fn logp_and_grad(&self, position: &Array1<f64>, grad: &mut Array1<f64>) -> f64 {
+            let inside = 1.0 - position[0] * position[0];
+            grad[0] = -6.0 * position[0] / inside;
+            3.0 * inside.ln()
         }
     }
 
@@ -2194,7 +2130,8 @@ mod tests {
             let m = chain.m as f64;
             let t0 = chain.t_0 as f64;
             let running = (m + t0) * chain.h_bar;
-            let from_step = chain.gamma * (chain.mu - chain.epsilon.ln()) * (m + t0) / m.sqrt();
+            let epsilon = chain.epsilon.expect("a warming chain has a step size");
+            let from_step = chain.gamma * (chain.mu - epsilon.ln()) * (m + t0) / m.sqrt();
             let bar = 4.0 * (m + t0) * f64::EPSILON * magnitude.max(1.0);
             assert!(
                 (running - sum).abs() <= bar,
@@ -2529,5 +2466,120 @@ mod tests {
             }
             _ => panic!("expected diagonal mass matrix"),
         }
+    }
+
+    /// With the target's variances as inverse mass, a trajectory is the unit
+    /// Gaussian's trajectory scaled by the standard deviations, which are powers of
+    /// two here so that the scaling is exact. The draws match only if no U-turn
+    /// test, inside a subtree or of the whole tree, depends on the scale.
+    #[test]
+    fn a_metric_equal_to_the_target_covariance_reproduces_the_unit_gaussian() {
+        let sd = vec![4.0, 0.25, 1.0];
+        let mut unit = GenericNUTSChain::new(UnitGaussian, Array1::from_elem(3, 0.5), 0.8);
+        let start = Array1::from_iter(sd.iter().map(|sd| 0.5 * sd));
+        let mut scaled = GenericNUTSChain::new(Scaled { sd: sd.clone() }, start, 0.8);
+        scaled.mass_matrix =
+            MassMatrix::diagonal_from_var(sd.iter().map(|sd| sd * sd).collect(), 1e-12);
+        unit.epsilon = Some(0.25);
+        scaled.epsilon = Some(0.25);
+        let expected = unit.set_seed(3).run(500, 0) * &Array1::from_vec(sd);
+        assert_eq!(scaled.set_seed(3).run(500, 0), expected);
+    }
+
+    #[test]
+    fn a_metric_that_is_not_the_covariance_keeps_the_target_variances() {
+        let sd = [1.0, 10.0];
+        let target = Scaled { sd: sd.to_vec() };
+        let mut chain = GenericNUTSChain::new(target, Array1::zeros(2), 0.8).set_seed(11);
+        chain.mass_matrix = MassMatrix::diagonal_from_var(vec![2.0, 60.0], 1e-12);
+        chain.epsilon = Some(0.5);
+        let sample = chain.run(40_000, 0);
+        for (d, sd) in sd.iter().enumerate() {
+            let ratio = sample.column(d).var(1.0) / (sd * sd);
+            assert!((ratio - 1.0).abs() < 0.1, "coordinate {d}: {ratio}");
+        }
+    }
+
+    #[test]
+    fn windows_double_and_the_last_one_reaches_the_end_buffer() {
+        let ends = |n_warmup: usize| -> Vec<usize> {
+            let mut warmup =
+                MassMatrixWarmup::<f64>::new(1, NUTSMassMatrixConfig::default(), false);
+            (1..=n_warmup)
+                .filter(|&m| warmup.note_if_window_end(m, n_warmup))
+                .collect()
+        };
+        assert_eq!(ends(1000), [100, 150, 250, 450, 949]);
+        // A second window of 50 would not fit, so the first one takes the rest.
+        assert_eq!(ends(180), [129]);
+        assert!(ends(125).is_empty());
+    }
+
+    #[test]
+    fn warmup_on_a_schedule_tunes_the_step_to_the_final_metric() {
+        let target = Scaled {
+            sd: vec![10.0, 0.1],
+        };
+        for seed in 0..4 {
+            let start = Array1::zeros(2);
+            let mut chain = GenericNUTSChain::new_shared(
+                std::sync::Arc::new(target.clone()),
+                start,
+                0.8,
+                NUTSMassMatrixConfig::default(),
+            )
+            .set_seed(seed);
+            chain.run(0, 1000);
+            assert_eq!(chain.epsilon, Some(chain.epsilon_bar));
+            let accept = (0..1000).map(|_| chain.step_accept()).sum::<f64>() / 1000.0;
+            // The average over the last 50 transitions ends near 0.93. A step tuned
+            // to the identity metric is a quarter as long and is accepted at 0.99.
+            assert!((0.7..0.97).contains(&accept), "seed {seed}: {accept}");
+        }
+    }
+
+    #[test]
+    fn steps_that_leave_the_support_count_as_refused() {
+        let mut chain = GenericNUTSChain::new(Bounded, Array1::zeros(1), 0.8).set_seed(5);
+        let sample = chain.run(2000, 500);
+        assert!(sample.iter().all(|x| x.abs() < 1.0));
+        // The variance of (1 - x^2)^3 is 1/9.
+        assert!((sample.var(1.0) - 1.0 / 9.0).abs() < 0.02);
+        let accept = (0..1000).map(|_| chain.step_accept()).sum::<f64>() / 1000.0;
+        assert!(accept > 0.65, "acceptance {accept}");
+    }
+
+    #[test]
+    fn a_run_without_warmup_uses_the_step_it_was_given_or_finds_one() {
+        let target = Scaled { sd: vec![0.01] };
+        let mut chain = GenericNUTSChain::new(target, Array1::zeros(1), 0.8).set_seed(1);
+        let sample = chain.run(100, 0);
+        let moved = (1..100).filter(|&i| sample[[i, 0]] != sample[[i - 1, 0]]);
+        assert!(moved.count() > 80);
+        chain.run(0, 200);
+        let adapted = chain.epsilon;
+        chain.run(10, 0);
+        assert_eq!(chain.epsilon, adapted);
+    }
+
+    #[test]
+    fn a_run_may_collect_nothing_and_any_seed_is_valid() {
+        let mut sampler =
+            GenericNUTS::new(UnitGaussian, vec![Array1::zeros(2); 3], 0.8).set_seed(u64::MAX);
+        assert_eq!(sampler.run(0, 20).dim(), (3, 0, 2));
+        assert_eq!(sampler.run(0, 0).dim(), (3, 0, 2));
+    }
+
+    #[test]
+    #[should_panic(expected = "no leapfrog step")]
+    fn a_target_without_finite_neighbours_is_reported() {
+        struct Undefined;
+        impl HamiltonianTarget<Array1<f64>> for Undefined {
+            fn logp_and_grad(&self, _: &Array1<f64>, grad: &mut Array1<f64>) -> f64 {
+                grad.fill(f64::NAN);
+                f64::NAN
+            }
+        }
+        GenericNUTSChain::new(Undefined, Array1::zeros(1), 0.8).step();
     }
 }

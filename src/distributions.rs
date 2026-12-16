@@ -396,7 +396,7 @@ where
             let exponent = -(diff * diff) / (two * var);
             lp += exponent;
         }
-        lp += -d * T::from(0.5).unwrap() * (var * T::from(PI).unwrap() * self.std * self.std).ln();
+        lp += -d * T::from(0.5).unwrap() * (two * T::from(PI).unwrap() * var).ln();
         lp
     }
 
@@ -462,15 +462,19 @@ where
     fn sample(&mut self) -> usize {
         let r: T = self.rng.random();
         let mut cum: T = T::zero();
-        let mut k = self.probs.len() - 1;
+        let mut last = 0;
         for (i, &p) in self.probs.iter().enumerate() {
             cum += p;
-            if r <= cum {
-                k = i;
-                break;
+            if r < cum {
+                return i;
+            }
+            if p > T::zero() {
+                last = i;
             }
         }
-        k
+        // Rounding can leave the total just below r. A category of probability 0 is
+        // never returned.
+        last
     }
 
     fn logp(&self, index: usize) -> T {
@@ -499,6 +503,12 @@ It is primarily used in Gibbs sampling to update one coordinate at a time.
 */
 pub trait Conditional<S> {
     fn sample(&mut self, index: usize, given: &[S]) -> S;
+
+    /// Reseeds the generator this distribution draws from. Every Gibbs chain gets a
+    /// clone of the distribution, so one that stores its generator must implement
+    /// this, or all chains draw the same numbers. The default does nothing, for
+    /// distributions that hold no generator.
+    fn set_seed(&mut self, _seed: u64) {}
 }
 
 // Define the Rosenbrock distribution.
@@ -598,6 +608,15 @@ mod continuous_tests {
             diff < 1e-7,
             "Expected diff < 1e-7, got {diff} with p={p} (expected ~{true_p})."
         );
+    }
+
+    #[test]
+    fn iso_gauss_proposal_logp_is_the_normal_density() {
+        let distr = IsotropicGaussian::new(2.0);
+        // ln N(1; 0, 2^2) + ln N(3; 0, 2^2)
+        let expected = -(8.0 * PI).ln() - 1.0 / 8.0 - 9.0 / 8.0;
+        let logp = distr.logp(&[0.0, 0.0], &[1.0, 3.0]);
+        assert!((logp - expected).abs() < 1e-12, "{logp} vs {expected}");
     }
 
     #[test]

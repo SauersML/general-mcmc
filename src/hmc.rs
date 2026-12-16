@@ -537,14 +537,13 @@ mod tests {
 
         let _ = sampler.run(0, 120);
 
-        let mass = sampler.inner.mass_diag();
-        assert_eq!(mass.len(), 2);
-        assert!(mass[0].is_finite() && mass[0] > 0.0);
-        assert!(mass[1].is_finite() && mass[1] > 0.0);
+        // The target variances are 0.25 and 9.
+        let inv = sampler.inner.inverse_mass();
+        assert_eq!(inv.len(), 2);
+        assert!(inv.iter().all(|v| v.is_finite() && *v > 0.0));
         assert!(
-            mass[1] > mass[0] * 4.0,
-            "Expected warmup to learn a larger mass for the broader axis, got {:?}",
-            mass
+            inv[1] > inv[0] * 4.0,
+            "Expected the broader axis to get the larger inverse mass, got {inv:?}"
         );
     }
 

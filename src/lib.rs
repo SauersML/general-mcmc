@@ -227,6 +227,7 @@
 
 pub mod batched_hmc;
 pub mod core;
+#[cfg(test)]
 mod dev_tools;
 mod diag_mass;
 pub mod distributions;

@@ -75,8 +75,9 @@ where
     /// let chain = GibbsMarkovChain::new(OneConditional, &[0.0, 0.0]);
     /// assert_eq!(chain.current_state, vec![0.0, 0.0]);
     /// ```
-    pub fn new(target: D, initial_state: &[T]) -> Self {
+    pub fn new(mut target: D, initial_state: &[T]) -> Self {
         let seed = rand::rng().random::<u64>();
+        target.set_seed(seed);
         Self {
             target,
             current_state: initial_state.to_vec(),
@@ -171,7 +172,8 @@ where
 
     /// Sets a new seed for the sampler and updates the seed for each chain.
     ///
-    /// Each chain's seed is updated to `seed + i`, where `i` is the chain index.
+    /// Each chain's seed is updated to `seed + i`, where `i` is the chain index, and passed
+    /// to its distribution through [`Conditional::set_seed`].
     ///
     /// # Arguments
     ///
@@ -179,8 +181,9 @@ where
     pub fn set_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         for (i, chain) in self.chains.iter_mut().enumerate() {
-            let chain_seed = seed + i as u64;
+            let chain_seed = seed.wrapping_add(i as u64);
             chain.seed = chain_seed;
+            chain.target.set_seed(chain_seed);
             chain.rng = SmallRng::seed_from_u64(chain_seed);
         }
         self
@@ -282,6 +285,10 @@ mod tests {
             } else {
                 panic!("Invalid coordinate index in MixtureConditional");
             }
+        }
+
+        fn set_seed(&mut self, seed: u64) {
+            self.rng = SmallRng::seed_from_u64(seed);
         }
     }
 
@@ -414,6 +421,31 @@ mod tests {
             100_000, // n_collect
             10_000,  // n_discard
             42,      // seed
+        );
+    }
+
+    #[test]
+    fn chains_draw_different_numbers_and_a_seed_repeats_them() {
+        let run = |seed: u64| {
+            let conditional = MixtureConditional {
+                mu0: 0.0,
+                sigma0: 1.0,
+                mu1: 1.0,
+                sigma1: 1.0,
+                pi0: 0.5,
+                rng: SmallRng::seed_from_u64(0),
+            };
+            GibbsSampler::new(conditional, init_det(2, 2))
+                .set_seed(seed)
+                .run(20, 0)
+                .unwrap()
+        };
+        let sample = run(u64::MAX);
+        assert_eq!(sample, run(u64::MAX));
+        assert_ne!(sample, run(1));
+        assert_ne!(
+            sample.index_axis(Axis(0), 0),
+            sample.index_axis(Axis(0), 1)
         );
     }
 

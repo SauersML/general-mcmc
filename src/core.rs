@@ -26,8 +26,8 @@ use rand_distr::StandardNormal;
 use rayon::prelude::*;
 use std::error::Error;
 use std::marker::Send;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// A lightweight summary of a chain state suitable for diagnostics.
@@ -269,102 +269,7 @@ where
             txs.push(tx);
         });
 
-        let progress_handle = thread::spawn(move || {
-            let sleep_ms = Duration::from_millis(250);
-            let timeout_ms = Duration::from_millis(0);
-            let multi = MultiProgress::new();
-
-            let pb_style = ProgressStyle::default_bar()
-                .template("{prefix:8} {bar:40.cyan/blue} {pos}/{len} ({eta}) | {msg}")
-                .unwrap()
-                .progress_chars("=>-");
-            let total: u64 = (n_collect + n_discard).try_into().unwrap();
-
-            // Global Progress bar
-            let global_pb = multi.add(ProgressBar::new((rxs.len() as u64) * total));
-            global_pb.set_style(pb_style.clone());
-            global_pb.set_prefix("Global");
-
-            let mut active: Vec<(usize, ProgressBar)> = (0..rxs.len().min(5))
-                .map(|chain_idx| {
-                    let pb = multi.add(ProgressBar::new(total));
-                    pb.set_style(pb_style.clone());
-                    pb.set_prefix(format!("Chain {chain_idx}"));
-                    (chain_idx, pb)
-                })
-                .collect();
-            let mut next_active = active.len();
-            let mut n_finished = 0;
-            let mut most_recent = vec![None; rxs.len()];
-            let mut total_progress;
-
-            loop {
-                for (i, rx) in rxs.iter().enumerate() {
-                    while let Ok(stats) = rx.recv_timeout(timeout_ms) {
-                        most_recent[i] = Some(stats)
-                    }
-                }
-
-                // Update chain progress bar messages
-                // and compute average acceptance probability
-                let mut to_replace = vec![false; active.len()];
-                let mut avg_p_accept = 0.0;
-                let mut n_available_stats = 0.0;
-                for (vec_idx, (i, pb)) in active.iter().enumerate() {
-                    if let Some(stats) = &most_recent[*i] {
-                        pb.set_position(stats.n);
-                        pb.set_message(format!("p(accept)≈{:.2}", stats.p_accept));
-                        avg_p_accept += stats.p_accept;
-                        n_available_stats += 1.0;
-
-                        if stats.n == total {
-                            to_replace[vec_idx] = true;
-                            n_finished += 1;
-                        }
-                    }
-                }
-                avg_p_accept /= n_available_stats;
-
-                // Update global progress bar
-                total_progress = 0;
-                for stats in most_recent.iter().flatten() {
-                    total_progress += stats.n;
-                }
-                global_pb.set_position(total_progress);
-                let valid: Vec<&ChainStats> = most_recent.iter().flatten().collect();
-                if valid.len() >= 2 {
-                    let rhats = collect_rhat(valid.as_slice());
-                    let max = max_skipnan(&rhats);
-                    global_pb.set_message(format!(
-                        "p(accept)≈{:.2} max(rhat)≈{:.2}",
-                        avg_p_accept, max
-                    ))
-                }
-
-                let mut to_remove = vec![];
-                for (i, replace) in to_replace.iter().enumerate() {
-                    if *replace && next_active < most_recent.len() {
-                        let pb = multi.add(ProgressBar::new(total));
-                        pb.set_style(pb_style.clone());
-                        pb.set_prefix(format!("Chain {next_active}"));
-                        active[i] = (next_active, pb);
-                        next_active += 1;
-                    } else if *replace {
-                        to_remove.push(i);
-                    }
-                }
-
-                to_remove.sort();
-                for i in to_remove.iter().rev() {
-                    active.remove(*i);
-                }
-
-                if n_finished >= most_recent.len() {
-                    break;
-                }
-                std::thread::sleep(sleep_ms);
-            }
-        });
+        let progress_handle = spawn_progress_bars(rxs, (n_collect + n_discard) as u64);
 
         let chain_sample: Vec<Array2<f64>> = thread::scope(|s| {
             let handles: Vec<thread::ScopedJoinHandle<Array2<f64>>> = chains
@@ -404,6 +309,73 @@ where
 }
 
 impl<T: Trace + Send, R: HasChains<T>> ChainRunner<T> for R {}
+
+/// Draws a global progress bar and one bar for each of up to five running chains of
+/// `total` transitions, until every chain has dropped the sender of its statistics.
+pub(crate) fn spawn_progress_bars(
+    rxs: Vec<Receiver<ChainStats>>,
+    total: u64,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let multi = MultiProgress::new();
+        let style = ProgressStyle::default_bar()
+            .template("{prefix:8} {bar:40.cyan/blue} {pos}/{len} ({eta}) | {msg}")
+            .unwrap()
+            .progress_chars("=>-");
+        let new_bar = |len: u64, prefix: String| {
+            let bar = multi.add(ProgressBar::new(len));
+            bar.set_style(style.clone());
+            bar.set_prefix(prefix);
+            bar
+        };
+        let global = new_bar(rxs.len() as u64 * total, "Global".to_string());
+        let mut waiting = 0..rxs.len();
+        let mut active: Vec<(usize, ProgressBar)> = Vec::new();
+        let mut latest: Vec<Option<ChainStats>> = vec![None; rxs.len()];
+        let mut finished = vec![false; rxs.len()];
+        loop {
+            while active.len() < 5
+                && let Some(chain) = waiting.next()
+            {
+                active.push((chain, new_bar(total, format!("Chain {chain}"))));
+            }
+            for (chain, rx) in rxs.iter().enumerate() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(stats) => latest[chain] = Some(stats),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            finished[chain] = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for (chain, bar) in &active {
+                if let Some(stats) = &latest[*chain] {
+                    bar.set_position(stats.n);
+                    bar.set_message(format!("p(accept)≈{:.2}", stats.p_accept));
+                }
+            }
+            let known: Vec<&ChainStats> = latest.iter().flatten().collect();
+            global.set_position(known.iter().map(|stats| stats.n).sum());
+            if known.len() >= 2 {
+                let p_accept = known.iter().map(|s| s.p_accept).sum::<f32>() / known.len() as f32;
+                global.set_message(format!(
+                    "p(accept)≈{p_accept:.2} max(rhat)≈{:.2}",
+                    max_skipnan(&collect_rhat(&known))
+                ));
+            }
+
+            if finished.iter().all(|&done| done) {
+                break;
+            }
+            active.retain(|(chain, _)| !finished[*chain]);
+            thread::sleep(Duration::from_millis(250));
+        }
+    })
+}
 
 /// Generates a vector of random initial positions from a standard normal distribution.
 ///

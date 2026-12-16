@@ -63,6 +63,9 @@ where
     }
 }
 
+/// A diagonal kinetic metric `M` for `p^T M^-1 p / 2`. The inverse mass is the
+/// target's variance, so the velocity `M^-1 p` moves every coordinate in units of
+/// its own spread, and momenta are drawn with standard deviation `sqrt(M)`.
 #[derive(Clone, Debug)]
 pub(crate) struct DiagMass<S> {
     inv: Vec<S>,
@@ -80,15 +83,9 @@ where
         }
     }
 
-    pub(crate) fn from_variance(mut var: Vec<S>, jitter: S) -> Self {
-        let mut inv = vec![S::zero(); var.len()];
-        let mut sqrt = vec![S::zero(); var.len()];
-        for i in 0..var.len() {
-            let v = var[i].max(jitter);
-            var[i] = v;
-            inv[i] = S::one() / v;
-            sqrt[i] = v.sqrt();
-        }
+    pub(crate) fn from_variance(var: Vec<S>, jitter: S) -> Self {
+        let inv: Vec<S> = var.into_iter().map(|v| v.max(jitter)).collect();
+        let sqrt = inv.iter().map(|v| v.sqrt().recip()).collect();
         Self { inv, sqrt }
     }
 

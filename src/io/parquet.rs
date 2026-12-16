@@ -122,6 +122,7 @@ data point `s` that chain `c` generated is assumed to be in `tensor[n][s][d]`.
 
 # Arguments
 * `tensor` - A reference to a Burn tensor with shape `[num_observations, num_chains, num_dimensions]`.
+  The samplers return chains first: pass them as `sample.swap_dims(0, 1)`.
 * `filename` - The file path where the Parquet data will be written.
 
 # Type Parameters

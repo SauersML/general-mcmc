@@ -188,7 +188,7 @@ where
     */
     pub fn seed(mut self, seed: u64) -> Self {
         for (i, chain) in self.chains.iter_mut().enumerate() {
-            let chain_seed = 1 + seed + i as u64;
+            let chain_seed = seed.wrapping_add(1 + i as u64);
             chain.rng = SmallRng::seed_from_u64(chain_seed);
             let proposal_seed = chain_seed.wrapping_add(0x9E3779B97F4A7C15);
             chain.proposal = chain.proposal.clone().set_seed(proposal_seed);

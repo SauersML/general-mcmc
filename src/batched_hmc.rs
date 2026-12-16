@@ -296,6 +296,7 @@ where
             step_size,
             self.n_leapfrog,
             mass_inv,
+            logp_current.clone(),
         );
 
         // 6. Compute proposed kinetic energy [n_chains]
@@ -320,7 +321,9 @@ where
         mean_accept
     }
 
-    /// Leapfrog integration on the entire batch.
+    /// Leapfrog integration on the entire batch. `logp` and `grad` are the density
+    /// and gradient at the starting position.
+    #[allow(clippy::too_many_arguments)]
     fn leapfrog(
         target: &Target,
         proposal_pos: &mut V,
@@ -329,10 +332,9 @@ where
         step_size: V::Scalar,
         n_leapfrog: usize,
         inv_mass: &[V::Scalar],
+        mut logp: V::Energy,
     ) -> V::Energy {
         let half = V::Scalar::from_f64(0.5).unwrap() * step_size;
-
-        let mut logp = target.logp_and_grad(proposal_pos, grad);
 
         for _ in 0..n_leapfrog {
             // Half momentum update
@@ -376,11 +378,7 @@ where
     }
 
     #[cfg(test)]
-    pub(crate) fn mass_diag(&self) -> Vec<V::Scalar> {
-        self.mass
-            .inv()
-            .iter()
-            .map(|&inv| V::Scalar::one() / inv)
-            .collect()
+    pub(crate) fn inverse_mass(&self) -> &[V::Scalar] {
+        self.mass.inv()
     }
 }

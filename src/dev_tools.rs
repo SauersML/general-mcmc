@@ -4,13 +4,11 @@ use std::time::Instant;
 ///
 /// The [`Timer`] struct is designed to measure and log the time elapsed between successive events or operations.
 /// It can be used to benchmark or trace code execution by printing the elapsed time along with a provided message.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timer {
     last: Instant,
 }
 
-#[allow(dead_code)]
 impl Timer {
     /// Creates a new [`Timer`] instance.
     ///
